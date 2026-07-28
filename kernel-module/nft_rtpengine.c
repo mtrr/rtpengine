@@ -460,6 +460,7 @@ struct re_shm {
 
 struct rtpengine_table {
 	atomic_t			refcnt;
+	atomic_t			opencnt;
 	rwlock_t			target_lock;
 
 	unsigned int			id;
@@ -1442,6 +1443,7 @@ static int proc_status_show(struct seq_file *m, void *v) {
 
 	read_lock_irqsave(&t->target_lock, flags);
 	seq_printf(m, "Refcount:    %u\n", atomic_read(&t->refcnt));
+	seq_printf(m, "Opencount:   %u\n", atomic_read(&t->opencnt));
 	seq_printf(m, "Targets:     %u\n", t->num_targets);
 	read_unlock_irqrestore(&t->target_lock, flags);
 
@@ -3134,6 +3136,8 @@ static int proc_control_open(struct inode *inode, struct file *file) {
 	if (!t)
 		return -ENOENT;
 
+	atomic_inc(&t->opencnt);
+
 	file->private_data = t;
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(5,1,0)
 	return stream_open(inode, file);
@@ -3148,6 +3152,8 @@ static int proc_control_close(struct inode *inode, struct file *file) {
 	t = file->private_data;
 	if (!t)
 		return 0;
+
+	atomic_dec(&t->opencnt);
 
 	file->private_data = NULL;
 	table_put(t);
@@ -6982,10 +6988,19 @@ static int ring_buffer_insert(int action, struct rtpengine_table *t, struct rtpe
 }
 
 
-static int rtpengine46(struct sk_buff *skb, struct sk_buff *oskb,
+// pull past the transport (UDP) header and trim to correct length
+static void rtpe_pull_trim(struct sk_buff *skb, unsigned int datalen) {
+	skb_gso_reset(skb);
+	skb_pull(skb, skb->transport_header - skb->network_header + sizeof(struct udphdr));
+	skb_trim(skb, datalen);
+}
+
+
+static int rtpengine46(struct sk_buff *oskb,
 		struct rtpengine_table *t, struct re_address *src,
 		struct re_address *dst, uint8_t in_tos, struct net *net)
 {
+	struct sk_buff *skb;
 	struct udphdr *uh;
 	struct rtpengine_target *g;
 	struct sk_buff *skb2;
@@ -7009,23 +7024,30 @@ static int rtpengine46(struct sk_buff *skb, struct sk_buff *oskb,
 	unsigned int output_group_idx = 0;
 	struct rtpengine_output_group *output_group;
 
-	skb_reset_transport_header(skb);
-	uh = udp_hdr(skb);
-	skb_pull(skb, sizeof(*uh));
-
-	datalen = ntohs(uh->len);
-	if (datalen < sizeof(*uh))
-		goto out_no_target;
-	datalen -= sizeof(*uh);
-	DBG("udp payload = %u\n", datalen);
-	skb_trim(skb, datalen);
+	uh = udp_hdr(oskb);
 
 	src->port = ntohs(uh->source);
 	dst->port = ntohs(uh->dest);
 
 	g = get_target(t, dst);
 	if (!g)
-		goto out_no_target;
+		return NFT_CONTINUE;
+
+	DBG("target found, local " MIPF "\n", MIPP(g->target.local));
+	DBG("target decrypt RTP hmac and cipher are %s and %s", g->decrypt_rtp.hmac->name,
+			g->decrypt_rtp.cipher->name);
+
+	datalen = ntohs(uh->len);
+	if (datalen < sizeof(*uh))
+		goto out_target;
+	datalen -= sizeof(*uh);
+	DBG("udp payload = %u\n", datalen);
+
+	skb = skb_copy_expand(oskb, MAX_HEADER, MAX_SKB_TAIL_ROOM, GFP_ATOMIC);
+	if (!skb)
+		goto out_target;
+
+	rtpe_pull_trim(skb, datalen);
 
 	// all our outputs filled?
 	_r_lock(&g->outputs_lock, flags);
@@ -7035,10 +7057,6 @@ static int rtpengine46(struct sk_buff *skb, struct sk_buff *oskb,
 		goto out;
 	}
 	_r_unlock(&g->outputs_lock, flags);
-
-	DBG("target found, local " MIPF "\n", MIPP(g->target.local));
-	DBG("target decrypt RTP hmac and cipher are %s and %s", g->decrypt_rtp.hmac->name,
-			g->decrypt_rtp.cipher->name);
 
 	if (is_stun(g, datalen, skb->data))
 		goto out;
@@ -7280,9 +7298,9 @@ out_error:
 out:
 	error_nf_action = ring_buffer_insert(error_nf_action, t, g, &g->raw_ring_buf,
 			g->target.raw_ring_buf.num, src, &g->target.local, skb, ktime_to_us(oskb->tstamp));
-	target_put(g);
-out_no_target:
 	kfree_skb(skb);
+out_target:
+	target_put(g);
 	return error_nf_action;
 }
 
@@ -7292,22 +7310,13 @@ out_no_target:
 
 
 static int rtpengine4(struct sk_buff *oskb, struct net *net, struct rtpengine_table *t) {
-	struct sk_buff *skb;
 	struct iphdr *ih;
 	struct re_address src, dst;
 
-	skb = skb_copy_expand(oskb, MAX_HEADER, MAX_SKB_TAIL_ROOM, GFP_ATOMIC);
-	if (!skb)
-		return NFT_CONTINUE;
-
-	skb_gso_reset(skb);
-	ih = ip_hdr(skb);
+	ih = ip_hdr(oskb);
 
 	if (ih->protocol != IPPROTO_UDP)
-		goto out;
-
-	// pull to transport (UDP) header
-	skb_pull(skb, skb->transport_header - skb->network_header);
+		return NFT_CONTINUE;
 
 	memset(&src, 0, sizeof(src));
 	memset(&dst, 0, sizeof(dst));
@@ -7316,11 +7325,7 @@ static int rtpengine4(struct sk_buff *oskb, struct net *net, struct rtpengine_ta
 	dst.family = AF_INET;
 	dst.u.ipv4 = ih->daddr;
 
-	return rtpengine46(skb, oskb, t, &src, &dst, (uint8_t)ih->tos, net);
-
-out:
-	kfree_skb(skb);
-	return NFT_CONTINUE;
+	return rtpengine46(oskb, t, &src, &dst, (uint8_t)ih->tos, net);
 }
 
 static unsigned int rtpe_xt_rtpengine4(struct sk_buff *oskb, const struct xt_action_param *par) {
@@ -7341,22 +7346,13 @@ static unsigned int rtpe_xt_rtpengine4(struct sk_buff *oskb, const struct xt_act
 
 
 static int rtpengine6(struct sk_buff *oskb, struct net *net, struct rtpengine_table *t) {
-	struct sk_buff *skb;
 	struct ipv6hdr *ih;
 	struct re_address src, dst;
 
-	skb = skb_copy_expand(oskb, MAX_HEADER, MAX_SKB_TAIL_ROOM, GFP_ATOMIC);
-	if (!skb)
-		return NFT_CONTINUE;
-
-	skb_gso_reset(skb);
-	ih = ipv6_hdr(skb);
+	ih = ipv6_hdr(oskb);
 
 	if (ih->nexthdr != IPPROTO_UDP)
-		goto out;
-
-	// pull to transport (UDP) header
-	skb_pull(skb, skb->transport_header - skb->network_header);
+		return NFT_CONTINUE;
 
 	memset(&src, 0, sizeof(src));
 	memset(&dst, 0, sizeof(dst));
@@ -7365,11 +7361,7 @@ static int rtpengine6(struct sk_buff *oskb, struct net *net, struct rtpengine_ta
 	dst.family = AF_INET6;
 	memcpy(&dst.u.ipv6, &ih->daddr, sizeof(dst.u.ipv6));
 
-	return rtpengine46(skb, oskb, t, &src, &dst, ipv6_get_dsfield(ih), net);
-
-out:
-	kfree_skb(skb);
-	return NFT_CONTINUE;
+	return rtpengine46(oskb, t, &src, &dst, ipv6_get_dsfield(ih), net);
 }
 
 static unsigned int rtpe_xt_rtpengine6(struct sk_buff *oskb, const struct xt_action_param *par) {
