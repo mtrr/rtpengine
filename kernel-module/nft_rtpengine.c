@@ -304,9 +304,9 @@ static int srtcp_decrypt_aes_gcm(struct re_crypto_context *, struct rtpengine_sr
 static int send_proxy_packet_output(struct sk_buff *skb, struct rtpengine_target *g,
 		int rtp_pt_idx,
 		struct rtpengine_output *o, struct rtp_parsed *rtp, int ssrc_idx,
-		struct net *);
+		struct net *, struct rtpengine_table *t);
 static int send_proxy_packet(struct sk_buff *skb, const struct re_address *src, const struct re_address *dst,
-		unsigned char tos, struct net *);
+		unsigned char tos, struct net *, struct rtpengine_table *);
 static uint32_t proxy_packet_srtp_encrypt(struct sk_buff *skb, struct re_crypto_context *ctx,
 		struct rtpengine_srtp *srtp,
 		struct rtp_parsed *rtp, int ssrc_idx,
@@ -488,6 +488,9 @@ struct rtpengine_table {
 	unsigned long			shm_total;
 
 	struct global_stats_counter	*rtpe_stats;
+
+	atomic64_t			skb_refs;
+	atomic64_t			skb_copies;
 
 	spinlock_t			player_lock;
 	struct list_head		play_streams;
@@ -1446,6 +1449,9 @@ static int proc_status_show(struct seq_file *m, void *v) {
 	seq_printf(m, "Opencount:   %u\n", atomic_read(&t->opencnt));
 	seq_printf(m, "Targets:     %u\n", t->num_targets);
 	read_unlock_irqrestore(&t->target_lock, flags);
+
+	seq_printf(m, "Skb refs:    %lu\n", (unsigned long) atomic64_read(&t->skb_refs));
+	seq_printf(m, "Skb copies:  %lu\n", (unsigned long) atomic64_read(&t->skb_copies));
 
 	// unlocked/unsafe read
 	seq_printf(m, "Players:     %u\n", t->num_play_streams);
@@ -3925,17 +3931,17 @@ static int target_find_ssrc(struct rtpengine_target *g, uint32_t ssrc) {
 	return -2;
 }
 
-static void parse_rtcp(struct rtp_parsed *rtp, struct sk_buff *skb) {
+static void parse_rtcp(struct rtp_parsed *rtp, unsigned int datalen, char *data) {
 	rtp->ok = 0;
 	rtp->rtcp = 0;
 
-	if (skb->len < sizeof(struct rtcp_header))
+	if (datalen < sizeof(struct rtcp_header))
 		return;
 
-	rtp->rtcp_header = (void *) skb->data;
+	rtp->rtcp_header = (struct rtcp_header *) data;
 	rtp->header_len = sizeof(struct rtcp_header);
-	rtp->payload = skb->data + sizeof(struct rtcp_header);
-	rtp->payload_len = skb->len - sizeof(struct rtcp_header);
+	rtp->payload = data + sizeof(struct rtcp_header);
+	rtp->payload_len = datalen - sizeof(struct rtcp_header);
 	rtp->rtcp = 1;
 }
 
@@ -4089,7 +4095,7 @@ static bool re_ring_send(const void *payload, size_t length,
 	data = skb_put(skb, length);
 	memcpy(data, payload, length);
 
-	send_proxy_packet(skb, src, dst, tos, NULL);
+	send_proxy_packet(skb, src, dst, tos, NULL, NULL);
 
 	return true;
 }
@@ -4128,7 +4134,7 @@ static int re_ring_sender(void *p) {
 			struct rtpengine_buf_slot *slot = &slots[s];
 			struct rtpengine_buf_metadata *metaslot = &metadata[s];
 
-			if (! re_ring_send(slot->steps[0].offset + buf->head, slot->steps[0].length,
+			if (!re_ring_send(slot->steps[0].offset + buf->head, slot->steps[0].length,
 					&metaslot->src, &metaslot->dst, metaslot->tos))
 				atomic_inc(&pair->errors);
 		}
@@ -4501,7 +4507,7 @@ static void play_stream_send_packet(struct re_play_stream *stream, struct re_pla
 	rtp.rtcp = 0;
 
 	proxy_packet_srtp_encrypt(skb, &stream->encrypt, &stream->info.encrypt, &rtp, 0, &stream->info.ssrc_stats);
-	send_proxy_packet(skb, &stream->info.src_addr, &stream->info.dst_addr, stream->info.tos, NULL);
+	send_proxy_packet(skb, &stream->info.src_addr, &stream->info.dst_addr, stream->info.tos, NULL, NULL);
 
 	atomic64_inc(&stream->info.stats->packets);
 	atomic64_add(packet->len, &stream->info.stats->bytes);
@@ -5425,7 +5431,7 @@ static ssize_t proc_control_read(struct file *file, char __user *ubuf, size_t bu
 
 
 static int send_proxy_packet4(struct sk_buff *skb, const struct re_address *src, const struct re_address *dst,
-		unsigned char tos, struct net *net)
+		unsigned char tos, struct net *net, struct rtpengine_table *t)
 {
 	struct iphdr *ih;
 	struct udphdr *uh;
@@ -5438,6 +5444,16 @@ static int send_proxy_packet4(struct sk_buff *skb, const struct re_address *src,
 		goto drop;
 
 	datalen = skb->len;
+
+	if (skb_headroom(skb) < sizeof(*uh) + sizeof(*ih)) {
+		struct sk_buff *skb2 = skb_copy_expand(skb, MAX_HEADER, MAX_SKB_TAIL_ROOM, GFP_ATOMIC);
+		if (!skb2)
+			goto drop;
+		if (t)
+			atomic64_inc(&t->skb_copies);
+		kfree_skb(skb);
+		skb = skb2;
+	}
 
 	uh = (void *) skb_push(skb, sizeof(*uh));
 	skb_reset_transport_header(skb);
@@ -5532,7 +5548,7 @@ drop:
 
 
 static int send_proxy_packet6(struct sk_buff *skb, const struct re_address *src, const struct re_address *dst,
-		unsigned char tos, struct net *net)
+		unsigned char tos, struct net *net, struct rtpengine_table *t)
 {
 	struct ipv6hdr *ih;
 	struct udphdr *uh;
@@ -5546,6 +5562,16 @@ static int send_proxy_packet6(struct sk_buff *skb, const struct re_address *src,
 		goto drop;
 
 	datalen = skb->len;
+
+	if (skb_headroom(skb) < sizeof(*uh) + sizeof(*ih)) {
+		struct sk_buff *skb2 = skb_copy_expand(skb, MAX_HEADER, MAX_SKB_TAIL_ROOM, GFP_ATOMIC);
+		if (!skb2)
+			goto drop;
+		if (t)
+			atomic64_inc(&t->skb_copies);
+		kfree_skb(skb);
+		skb = skb2;
+	}
 
 	uh = (void *) skb_push(skb, sizeof(*uh));
 	skb_reset_transport_header(skb);
@@ -5625,7 +5651,7 @@ drop:
 
 
 static int send_proxy_packet(struct sk_buff *skb, const struct re_address *src, const struct re_address *dst,
-		unsigned char tos, struct net *net)
+		unsigned char tos, struct net *net, struct rtpengine_table *t)
 {
 	if (src->family != dst->family) {
 		log_err("address family mismatch");
@@ -5639,11 +5665,11 @@ static int send_proxy_packet(struct sk_buff *skb, const struct re_address *src, 
 
 	switch (src->family) {
 		case AF_INET:
-			return send_proxy_packet4(skb, src, dst, tos, net);
+			return send_proxy_packet4(skb, src, dst, tos, net, t);
 			break;
 
 		case AF_INET6:
-			return send_proxy_packet6(skb, src, dst, tos, net);
+			return send_proxy_packet6(skb, src, dst, tos, net, t);
 			break;
 
 		default:
@@ -5662,22 +5688,22 @@ drop:
 
 
 /* XXX shared code */
-static void parse_rtp(struct rtp_parsed *rtp, struct sk_buff *skb) {
+static void parse_rtp(struct rtp_parsed *rtp, unsigned int datalen, char *data) {
 	size_t ext_len;
 
-	if (skb->len < sizeof(*rtp->rtp_header))
+	if (datalen < sizeof(*rtp->rtp_header))
 		goto error;
-	rtp->rtp_header = (void *) skb->data;
+	rtp->rtp_header = (struct rtp_header *) data;
 	if ((rtp->rtp_header->v_p_x_cc & 0xc0) != 0x80) /* version 2 */
 		goto error;
 	rtp->header_len = sizeof(*rtp->rtp_header);
 
 	/* csrc list */
 	rtp->header_len += (rtp->rtp_header->v_p_x_cc & 0xf) * 4;
-	if (skb->len < rtp->header_len)
+	if (datalen < rtp->header_len)
 		goto error;
-	rtp->payload = skb->data + rtp->header_len;
-	rtp->payload_len = skb->len - rtp->header_len;
+	rtp->payload = data + rtp->header_len;
+	rtp->payload_len = datalen - rtp->header_len;
 
 	if ((rtp->rtp_header->v_p_x_cc & 0x10)) {
 		/* extension */
@@ -6410,36 +6436,36 @@ static inline int srtcp_decrypt(struct re_crypto_context *c,
 }
 
 
-static inline bool is_muxed_rtcp(struct sk_buff *skb) {
+static inline bool is_muxed_rtcp(unsigned int datalen, const char *data) {
 	// XXX shared code
 	unsigned char m_pt;
-	if (skb->len < 8) // minimum RTCP size
+	if (datalen < 8) // minimum RTCP size
 		return false;
-	m_pt = skb->data[1];
+	m_pt = data[1];
 	if (m_pt < 194)
 		return false;
 	if (m_pt > 223)
 		return false;
 	return true;
 }
-static inline int is_rtcp_fb_packet(struct sk_buff *skb) {
+static inline int is_rtcp_fb_packet(unsigned int datalen, const char *data) {
 	unsigned char m_pt;
-	size_t left = skb->len;
-	size_t offset = 0;
+	unsigned int left = datalen;
+	unsigned int offset = 0;
 	unsigned int packets = 0;
 	uint16_t len;
 
 	while (1) {
 		if (left < 8) // minimum RTCP size
 			return 0;
-		m_pt = skb->data[offset + 1];
+		m_pt = data[offset + 1];
 		// only RTPFB and PSFB
 		if (m_pt != 205 && m_pt != 206)
 			return 0;
 
 		// length check
-		len = (((unsigned char) skb->data[offset + 2]) << 8)
-			| ((unsigned char) skb->data[offset + 3]);
+		len = ((data[offset + 2]) << 8)
+			| data[offset + 3];
 		len++;
 		len <<= 2;
 		if (len > left) // invalid
@@ -6472,12 +6498,12 @@ static inline int is_stun(struct rtpengine_target *g, unsigned int datalen, unsi
 	return 1; // probably STUN
 }
 
-static inline int is_dtls(struct sk_buff *skb) {
-	if (skb->len < 1)
+static inline int is_dtls(unsigned int datalen, const char *data) {
+	if (datalen < 1)
 		return 0;
-	if (skb->data[0] < 20)
+	if (data[0] < 20)
 		return 0;
-	if (skb->data[0] > 63)
+	if (data[0] > 63)
 		return 0;
 	return 1;
 }
@@ -6554,6 +6580,34 @@ static struct sk_buff *intercept_skb_copy(struct sk_buff *oskb, const struct re_
 	return ret;
 }
 
+
+static struct sk_buff *rtpe_skb_cpy(const struct sk_buff *oskb, const struct rtp_parsed *rtp,
+		struct rtp_parsed *rtp2, struct rtpengine_table *t)
+{
+	struct sk_buff *skb;
+	long offset;
+
+	skb = skb_copy_expand(oskb, MAX_HEADER, MAX_SKB_TAIL_ROOM, GFP_ATOMIC);
+	if (!skb)
+		return NULL;
+
+	atomic64_inc(&t->skb_copies);
+
+	// adjust RTP pointers
+	*rtp2 = *rtp;
+	offset = skb->data - oskb->data;
+	if (rtp->rtp_header)
+		rtp2->rtp_header = (void *) (((char *) rtp2->rtp_header) + offset);
+	rtp2->payload = (void *) (((char *) rtp2->payload) + offset);
+	if (rtp2->extension)
+		rtp2->extension = (void *) (((char *) rtp2->extension) + offset);
+	if (rtp2->ext_hdr)
+		rtp2->ext_hdr = (void *) (((char *) rtp2->ext_hdr) + offset);
+
+	return skb;
+}
+
+
 static void proxy_packet_output_rtcp(struct sk_buff *skb, struct rtpengine_output *o,
 		struct rtp_parsed *rtp, int ssrc_idx)
 {
@@ -6599,16 +6653,16 @@ static uint32_t proxy_packet_srtp_encrypt(struct sk_buff *skb, struct re_crypto_
 
 #include "extmap_filter.inc.c"
 
-static bool proxy_packet_output_rtXp(struct sk_buff *skb, struct rtpengine_output *o,
+static struct sk_buff *proxy_packet_output_rtXp(struct sk_buff *skb, struct rtpengine_output *o,
 		int rtp_pt_idx,
-		struct rtp_parsed *rtp, int ssrc_idx)
+		struct rtp_parsed *rtp, int ssrc_idx, struct rtpengine_table *t)
 {
 	int i;
 	uint32_t pkt_idx;
 
 	if (!rtp->ok) {
 		proxy_packet_output_rtcp(skb, o, rtp, ssrc_idx);
-		return true;
+		return skb;
 	}
 
 	if (o->output.extmap)
@@ -6617,12 +6671,12 @@ static bool proxy_packet_output_rtXp(struct sk_buff *skb, struct rtpengine_outpu
 	if (rtp_pt_idx >= 0) {
 		// blackhole?
 		if (o->output.pt_output[rtp_pt_idx].blackhole)
-			return false;
+			goto drop;
 
 		// pattern rewriting
 		if (o->output.pt_output[rtp_pt_idx].min_payload_len
 				&& rtp->payload_len < o->output.pt_output[rtp_pt_idx].min_payload_len)
-			return false;
+			goto drop;
 
 		if (o->output.pt_output[rtp_pt_idx].replace_pattern_len) {
 			if (o->output.pt_output[rtp_pt_idx].replace_pattern_len == 1)
@@ -6646,6 +6700,15 @@ static bool proxy_packet_output_rtXp(struct sk_buff *skb, struct rtpengine_outpu
 			rtp->rtp_header->ssrc = o->output.ssrc_out[ssrc_idx];
 	}
 
+	// copy to encrypt/authenticate needed?
+	if (o->output.encrypt.hmac != REH_NULL || o->encrypt_rtp.cipher->encrypt_rtp) {
+		struct sk_buff *skb2 = rtpe_skb_cpy(skb, rtp, rtp, t);
+		if (!skb2)
+			goto drop;
+		kfree_skb(skb);
+		skb = skb2;
+	}
+
 	pkt_idx = proxy_packet_srtp_encrypt(skb, &o->encrypt_rtp, &o->output.encrypt,
 			rtp, ssrc_idx, o->output.ssrc_stats);
 
@@ -6656,20 +6719,22 @@ static bool proxy_packet_output_rtXp(struct sk_buff *skb, struct rtpengine_outpu
 		atomic_set(&o->output.ssrc_stats[ssrc_idx]->timestamp, ntohl(rtp->rtp_header->timestamp));
 	}
 
-	return true;
+	return skb;
+
+drop:
+	kfree_skb(skb);
+	return NULL;
 }
 
 static int send_proxy_packet_output(struct sk_buff *skb, struct rtpengine_target *g,
 		int rtp_pt_idx,
 		struct rtpengine_output *o, struct rtp_parsed *rtp, int ssrc_idx,
-		struct net *net)
+		struct net *net, struct rtpengine_table *t)
 {
-	bool send_or_not = proxy_packet_output_rtXp(skb, o, rtp_pt_idx, rtp, ssrc_idx);
-	if (!send_or_not) {
-		kfree_skb(skb);
+	skb = proxy_packet_output_rtXp(skb, o, rtp_pt_idx, rtp, ssrc_idx, t);
+	if (!skb)
 		return 0;
-	}
-	return send_proxy_packet(skb, &o->output.src_addr, &o->output.dst_addr, o->output.tos, net);
+	return send_proxy_packet(skb, &o->output.src_addr, &o->output.dst_addr, o->output.tos, net, t);
 }
 
 
@@ -7000,18 +7065,17 @@ static int rtpengine46(struct sk_buff *oskb,
 		struct rtpengine_table *t, struct re_address *src,
 		struct re_address *dst, uint8_t in_tos, struct net *net)
 {
-	struct sk_buff *skb;
+	struct sk_buff *skb = NULL;
 	struct udphdr *uh;
 	struct rtpengine_target *g;
 	struct sk_buff *skb2;
 	int err;
-	int error_nf_action = NFT_CONTINUE;
-	int nf_action = NF_DROP;
+	int nf_action = NFT_CONTINUE;
 	int rtp_pt_idx = -2;
 	int ssrc_idx = -1;
+	unsigned char *data;
 	unsigned int datalen, datalen_out;
 	struct rtp_parsed rtp, rtp2;
-	ssize_t offset;
 	uint32_t pkt_idx;
 	struct re_stream *stream;
 	struct re_stream_packet *packet;
@@ -7043,23 +7107,19 @@ static int rtpengine46(struct sk_buff *oskb,
 	datalen -= sizeof(*uh);
 	DBG("udp payload = %u\n", datalen);
 
-	skb = skb_copy_expand(oskb, MAX_HEADER, MAX_SKB_TAIL_ROOM, GFP_ATOMIC);
-	if (!skb)
-		goto out_target;
-
-	rtpe_pull_trim(skb, datalen);
+	data = ((unsigned char *) uh) + sizeof(*uh);
 
 	// all our outputs filled?
 	_r_lock(&g->outputs_lock, flags);
 	if (g->outputs_unfilled) {
 		// pass to application
 		_r_unlock(&g->outputs_lock, flags);
-		goto out;
+		goto out_target;
 	}
 	_r_unlock(&g->outputs_lock, flags);
 
-	if (is_stun(g, datalen, skb->data))
-		goto out;
+	if (is_stun(g, datalen, data))
+		goto out_target;
 
 	// source checks;
 	if (g->target.src_mismatch == MSM_IGNORE)
@@ -7067,22 +7127,24 @@ static int rtpengine46(struct sk_buff *oskb,
 	else if (!memcmp(&g->target.expected_src, src, sizeof(*src)))
 		; // source matched
 	else if (g->target.src_mismatch == MSM_PROPAGATE)
-		goto out; // source mismatched, pass to userspace
+		goto out_target; // source mismatched, pass to userspace
 	else {
 		/* MSM_DROP */
-		error_nf_action = NF_DROP;
+		nf_action = NF_DROP;
 		errstr = "source address mismatch";
 		goto out_error;
 	}
 
-	packet_ts = ktime_to_us(skb->tstamp);
+	packet_ts = ktime_to_us(oskb->tstamp);
 
-	if (g->target.dtls && is_dtls(skb))
-		goto out;
+	if (g->target.dtls && is_dtls(datalen, data))
+		goto out_target;
 	if (g->target.non_forwarding && !g->target.do_intercept) {
-		if (g->target.blackhole)
+		if (g->target.blackhole) {
+			nf_action = NF_DROP;
 			goto do_stats; // and drop
-		goto out; // pass to userspace
+		}
+		goto out_target; // pass to userspace
 	}
 
 	// RTP processing
@@ -7090,26 +7152,27 @@ static int rtpengine46(struct sk_buff *oskb,
 	rtp.rtcp = 0;
 	is_rtcp = NOT_RTCP;
 	if (g->target.rtp) {
-		if (is_muxed_rtcp(skb)) {
+		if (is_muxed_rtcp(datalen, data)) {
 			is_rtcp = RTCP;
-			if (g->target.rtcp_fb_fw && is_rtcp_fb_packet(skb))
+			if (g->target.rtcp_fb_fw && is_rtcp_fb_packet(datalen, data))
 				; // forward and then drop
 			else if (g->target.rtcp_fw)
 				is_rtcp = RTCP_FORWARD; // forward, mark, and pass to userspace
 			else
-				goto out; // just pass to userspace
+				goto out_action; // just pass to userspace
 
-			parse_rtcp(&rtp, skb);
+			parse_rtcp(&rtp, datalen, data);
 			if (!rtp.rtcp)
-				goto out;
+				goto out_action;
 		}
 		else {
 			// not RTCP
-			parse_rtp(&rtp, skb);
+			parse_rtp(&rtp, datalen, data);
 			if (!rtp.ok && g->target.rtp_only)
-				goto out; // pass to userspace
+				goto out_action; // pass to userspace
 		}
 	}
+
 	if (rtp.ok) {
 		// RTP ok
 		rtp_pt_idx = rtp_payload_type(rtp.rtp_header, &g->target, &g->last_pt);
@@ -7128,6 +7191,15 @@ static int rtpengine46(struct sk_buff *oskb,
 
 		pkt_idx = rtp_packet_index(&g->decrypt_rtp, &g->target.decrypt, rtp.rtp_header, ssrc_idx,
 				g->target.ssrc_stats);
+
+		// copy to decrypt/authenticate needed?
+		if (g->target.decrypt.hmac != REH_NULL || g->decrypt_rtp.cipher->decrypt_rtp) {
+			errstr = "out of memory";
+			skb = rtpe_skb_cpy(oskb, &rtp, &rtp, t);
+			if (!skb)
+				goto out_error;
+		}
+
 		errstr = "SRTP authentication tag mismatch";
 		if (srtp_auth_validate(&g->decrypt_rtp, &g->target.decrypt, &rtp, &pkt_idx, ssrc_idx,
 					g->target.ssrc_stats))
@@ -7136,7 +7208,7 @@ static int rtpengine46(struct sk_buff *oskb,
 		// if RTP, only forward packets of known/passthrough payload types
 		if (rtp_pt_idx < 0) {
 			if (g->target.pt_filter)
-				goto out;
+				goto out_action;
 		}
 		else {
 			if (output_group_idx == -1u)
@@ -7153,6 +7225,18 @@ static int rtpengine46(struct sk_buff *oskb,
 		err = srtp_decrypt(&g->decrypt_rtp, &g->target.decrypt, &rtp, &pkt_idx);
 		if (err < 0)
 			goto out_error;
+
+		// everything passed, we will definitely handle this packet
+		nf_action = NF_DROP;
+
+		// if we haven't made a copy yet, we can use the original skb directly
+		if (!skb) {
+			skb = skb_get(oskb);
+			atomic64_inc(&t->skb_refs);
+		}
+
+		rtpe_pull_trim(skb, datalen);
+
 		if (err == 1)
 			update_packet_index(&g->decrypt_rtp, &g->target.decrypt, pkt_idx, ssrc_idx,
 					g->target.ssrc_stats);
@@ -7171,6 +7255,16 @@ static int rtpengine46(struct sk_buff *oskb,
 	}
 	else if (is_rtcp != NOT_RTCP && rtp.rtcp) {
 		pkt_idx = 0;
+
+		// always make a copy for RTCP
+		// (even if technically not needed for NF_DROP case below)
+		errstr = "out of memory";
+		skb = rtpe_skb_cpy(oskb, &rtp, &rtp, t);
+		if (!skb)
+			goto out_error;
+
+		rtpe_pull_trim(skb, datalen);
+
 		err = srtcp_auth_validate(&g->decrypt_rtcp, &g->target.decrypt, &rtp, &pkt_idx);
 		errstr = "SRTCP authentication tag mismatch";
 		if (err == -1)
@@ -7185,8 +7279,17 @@ static int rtpengine46(struct sk_buff *oskb,
 		if (is_rtcp == RTCP_FORWARD) {
 			// mark packet as "handled" with negative timestamp
 			oskb->tstamp = (ktime_t) {-ktime_to_ns(oskb->tstamp)};
-			nf_action = NFT_CONTINUE;
 		}
+		else
+			nf_action = NF_DROP;
+	}
+	else {
+		// forward non-RTP/RTCP. no copy needed
+		skb = skb_get(oskb);
+		atomic64_inc(&t->skb_refs);
+		nf_action = NF_DROP;
+
+		rtpe_pull_trim(skb, datalen);
 	}
 
 	if (g->target.do_intercept) {
@@ -7219,11 +7322,11 @@ static int rtpengine46(struct sk_buff *oskb,
 		if (i == (end_idx - 1)) {
 			skb2 = skb; // last iteration - use original
 			skb = NULL;
-			offset = 0;
+			rtp2 = rtp;
 		}
 		else {
 			// make copy
-			skb2 = skb_copy_expand(skb, MAX_HEADER, MAX_SKB_TAIL_ROOM, GFP_ATOMIC);
+			skb2 = rtpe_skb_cpy(skb, &rtp, &rtp2, t);
 			if (!skb2) {
 				log_err("out of memory while creating skb copy");
 				atomic64_inc(&g->target.stats->errors);
@@ -7231,22 +7334,11 @@ static int rtpengine46(struct sk_buff *oskb,
 				atomic64_inc(&t->rtpe_stats->errors_kernel);
 				continue;
 			}
-			skb_gso_reset(skb2);
-			offset = skb2->data - skb->data;
 		}
-		// adjust RTP pointers
-		rtp2 = rtp;
-		if (rtp.rtp_header)
-			rtp2.rtp_header = (void *) (((char *) rtp2.rtp_header) + offset);
-		rtp2.payload = (void *) (((char *) rtp2.payload) + offset);
-		if (rtp2.extension)
-			rtp2.extension = (void *) (((char *) rtp2.extension) + offset);
-		if (rtp2.ext_hdr)
-			rtp2.ext_hdr = (void *) (((char *) rtp2.ext_hdr) + offset);
 
 		datalen_out = skb2->len;
 
-		err = send_proxy_packet_output(skb2, g, rtp_pt_idx, o, &rtp2, ssrc_idx, net);
+		err = send_proxy_packet_output(skb2, g, rtp_pt_idx, o, &rtp2, ssrc_idx, net, t);
 		if (err) {
 			atomic64_inc(&g->target.stats->errors);
 			atomic64_inc(&g->target.iface_stats->in.errors);
@@ -7284,24 +7376,26 @@ do_stats:
 		atomic64_inc(&g->target.iface_stats->in.errors);
 	}
 
-	target_put(g);
-	if (skb)
-		kfree_skb(skb);
-
-	return nf_action;
+	// no error
+	goto out_action;
 
 out_error:
 	log_err("x_tables action failed: %s", errstr);
 	atomic64_inc(&g->target.stats->errors);
 	atomic64_inc(&g->target.iface_stats->in.errors);
 	atomic64_inc(&t->rtpe_stats->errors_kernel);
-out:
-	error_nf_action = ring_buffer_insert(error_nf_action, t, g, &g->raw_ring_buf,
-			g->target.raw_ring_buf.num, src, &g->target.local, skb, ktime_to_us(oskb->tstamp));
-	kfree_skb(skb);
+
+out_action:
+	if (skb) {
+		nf_action = ring_buffer_insert(nf_action, t, g, &g->raw_ring_buf,
+				g->target.raw_ring_buf.num, src, &g->target.local,
+				skb, ktime_to_us(oskb->tstamp));
+		kfree_skb(skb);
+	}
+
 out_target:
 	target_put(g);
-	return error_nf_action;
+	return nf_action;
 }
 
 

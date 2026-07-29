@@ -1297,7 +1297,6 @@ static bool __init_streams(struct call_media *A, const struct stream_params *sp,
 				ilog(LOG_WARN, "Both strict-source and media-handover are set, "
 						"which are mutually exclusive");
 		}
-		bf_copy_same(&a->ps_flags, &A->media_flags, SHARED_FLAG_ICE);
 
 		/* RTCP */
 		if (!MEDIA_ISSET(A, RTCP_MUX))
@@ -1337,7 +1336,6 @@ static bool __init_streams(struct call_media *A, const struct stream_params *sp,
 				ilog(LOG_WARN, "Both strict-source and media-handover are set, "
 						"which are mutually exclusive");
 		}
-		bf_copy_same(&a->ps_flags, &A->media_flags, SHARED_FLAG_ICE);
 
 		PS_CLEAR(a, ZERO_ADDR);
 
@@ -1507,6 +1505,8 @@ static void __ice_offer(const sdp_ng_flags *flags, struct call_media *this,
 
 		if (flags->trickle_ice)
 			MEDIA_SET(this, TRICKLE_ICE);
+		if (flags->ice2)
+			MEDIA_SET(this, ICE2);
 	}
 	else if (flags->opmode == OP_SUBSCRIBE_REQ) {
 		// leave source media (`other`) alone
@@ -1525,6 +1525,8 @@ static void __ice_offer(const sdp_ng_flags *flags, struct call_media *this,
 
 		if (flags->trickle_ice)
 			MEDIA_SET(this, TRICKLE_ICE);
+		if (flags->ice2)
+			MEDIA_SET(this, ICE2);
 	}
 
 	/* determine roles (even if we don't actually do ICE) */
@@ -3254,7 +3256,7 @@ static void media_update_flags(struct call_media *media, struct stream_params *s
 	/* copy parameters advertised by the sender of this message */
 	bf_copy_same(&media->media_flags, &sp->sp_flags,
 			SHARED_FLAG_RTCP_MUX | SHARED_FLAG_ASYMMETRIC | SHARED_FLAG_UNIDIRECTIONAL |
-			SHARED_FLAG_ICE | SHARED_FLAG_TRICKLE_ICE | SHARED_FLAG_ICE_LITE_PEER |
+			SHARED_FLAG_ICE | SHARED_FLAG_ICE2 | SHARED_FLAG_TRICKLE_ICE | SHARED_FLAG_ICE_LITE_PEER |
 			SHARED_FLAG_END_OF_CANDIDATES | SHARED_FLAG_EXTMAP_SHORT |
 			SHARED_FLAG_RTCP_FB | SHARED_FLAG_LEGACY_OSRTP | SHARED_FLAG_LEGACY_OSRTP_REV);
 }
