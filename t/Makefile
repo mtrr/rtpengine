@@ -88,6 +88,7 @@ include ../lib/common.Makefile
 TESTS := test-bitstr aes-crypt aead-aes-crypt test-const_str_hash.strhash
 ifeq ($(with_transcoding),yes)
 TESTS += test-transcode test-dtmf-detect test-payload-tracker test-resample test-stats test-mix-buffer
+TESTS += test-sequencer
 ifeq ($(RTPENGINE_EXTENDED_TESTS),1)
 TESTS += test-amr-decode test-amr-encode
 endif
@@ -293,6 +294,7 @@ test-mix-buffer:	test-mix-buffer.o \
 	../daemon/helpers.o \
 	../daemon/rtp.o \
 	../daemon/ssrc.o \
+	../lib/avc.o \
 	../lib/bencode.o \
 	../lib/bufferpool.o \
 	../lib/cchain.o \
@@ -322,6 +324,7 @@ spandsp_raw_fax_tests: spandsp_send_fax_pcm spandsp_recv_fax_pcm spandsp_send_fa
 test-amr-decode: test-amr-decode.o \
 	$(COMMONOBJS) \
 	../lib/amr.strhash.o \
+	../lib/avc.o \
 	../lib/bencode.o \
 	../lib/cchain.o \
 	../lib/codeclib.o \
@@ -334,6 +337,7 @@ test-amr-decode: test-amr-decode.o \
 test-amr-encode: test-amr-encode.o \
 	$(COMMONOBJS) \
 	../lib/amr.strhash.o \
+	../lib/avc.o \
 	../lib/bencode.o \
 	../lib/cchain.o \
 	../lib/codeclib.o \
@@ -394,6 +398,7 @@ test-stats:	test-stats.o \
 	../daemon/timerthread.o \
 	../daemon/udp_listener.o \
 	../daemon/websocket.o \
+	../lib/avc.o \
 	../lib/bencode.o \
 	../lib/bufferpool.o \
 	../lib/cchain.o \
@@ -455,6 +460,7 @@ test-transcode:	test-transcode.o \
 	../daemon/udp_listener.o \
 	../daemon/websocket.o \
 	../lib/amr.strhash.o \
+	../lib/avc.o \
 	../lib/bencode.o \
 	../lib/bufferpool.o \
 	../lib/cchain.o \
@@ -478,8 +484,19 @@ test-transcode:	test-transcode.o \
 	../lib/uring.o \
 	log.o
 
+test-sequencer:	test-sequencer.o \
+	$(COMMONOBJS) \
+	../lib/avc.o \
+	../lib/bencode.o \
+	../lib/cchain.o \
+	../lib/codeclib.o \
+	../lib/dtmflib.o \
+	../lib/resample.o \
+	log.o
+
 test-resample:	test-resample.o \
 	$(COMMONOBJS) \
+	../lib/avc.o \
 	../lib/bencode.o \
 	../lib/cchain.o \
 	../lib/codeclib.o \
@@ -495,6 +512,7 @@ test-payload-tracker: test-payload-tracker.o \
 	../daemon/helpers.o \
 	../daemon/rtp.o \
 	../daemon/ssrc.o \
+	../lib/avc.o \
 	../lib/bencode.o \
 	../lib/bufferpool.o \
 	../lib/cchain.o \
@@ -528,3 +546,7 @@ spandsp_send_fax_pcm.c:	../lib/spandsp_logging.compat
 spandsp_send_fax_t38.c:	../lib/spandsp_logging.compat
 spandsp_recv_fax_t38.c:	../lib/spandsp_logging.compat
 spandsp_recv_fax_pcm.c:	../lib/spandsp_logging.compat
+
+../lib/codeclib.o: ../lib/fix_frame_channel_layout.compat
+
+../lib/avc.o: ../lib/fix_frame_channel_layout.compat

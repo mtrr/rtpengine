@@ -1,8 +1,4 @@
 #include "codeclib.h"
-#include <libavcodec/avcodec.h>
-#include <libavformat/avformat.h>
-#include <libavfilter/avfilter.h>
-#include <libavutil/opt.h>
 #include <glib.h>
 #include <dlfcn.h>
 #include "str.h"
@@ -16,7 +12,6 @@
 
 
 
-#define PACKET_SEQ_DUPE_THRES 100
 #define PACKET_TS_RESET_THRES 5000 // milliseconds
 
 
@@ -32,16 +27,6 @@ static void generic_cn_dtx_cleanup(decoder_t *);
 static int generic_cn_dtx(decoder_t *, GQueue *, int);
 
 
-
-const codec_type_t codec_type_avcodec = {
-	.def_init = avc_def_init,
-	.decoder_init = avc_decoder_init,
-	.decoder_input = avc_decoder_input,
-	.decoder_close = avc_decoder_close,
-	.encoder_init = avc_encoder_init,
-	.encoder_input = avc_encoder_input,
-	.encoder_close = avc_encoder_close,
-};
 
 const dtx_method_t dtx_method_silence = {
 	.method_id = DTX_SILENCE,
@@ -68,12 +53,8 @@ void (*codeclib_thread_loop)(void);
 
 
 TYPED_GHASHTABLE(codecs_by_name, str, struct codec_def_s, str_case_hash, str_case_equal, NULL, NULL)
-TYPED_GHASHTABLE(codecs_by_id_alloc, void, struct codec_def_s, g_direct_hash, g_direct_equal, NULL, g_free)
 
 static codecs_by_name codecs_by_name_ht;
-
-static rwlock_t generic_ffmpeg_codecs_lock = RWLOCK_STATIC_INIT;
-static codecs_by_id_alloc generic_ffmpeg_codecs;
 
 
 
@@ -89,46 +70,6 @@ codec_def_t *codec_find(const str *name, enum media_type type) {
 codec_def_t *codec_get_pcm16(void) {
 	return codec_def_pcm16;
 }
-
-
-
-
-const char *avc_decoder_init(decoder_t *dec, const str *extra_opts) {
-	const AVCodec *codec = dec->def->decoder;
-	if (!codec)
-		return "codec not supported";
-
-	dec->avc.avpkt = av_packet_alloc();
-
-	dec->avc.avcctx = avcodec_alloc_context3(codec);
-	if (!dec->avc.avcctx)
-		return "failed to alloc codec context";
-	SET_CHANNELS(dec->avc.avcctx, dec->in_format.channels);
-	DEF_CH_LAYOUT(&dec->avc.avcctx->CH_LAYOUT, dec->in_format.channels);
-	dec->avc.avcctx->sample_rate = dec->in_format.clockrate;
-
-	if (dec->def->set_dec_options)
-		dec->def->set_dec_options(dec, extra_opts);
-
-	int i = avcodec_open2(dec->avc.avcctx, codec, NULL);
-	if (i) {
-		ilog(LOG_ERR | LOG_FLAG_LIMIT, "Error returned from libav: %s", av_error(i));
-		return "failed to open codec context";
-	}
-
-#if LIBAVCODEC_VERSION_INT >= AV_VERSION_INT(61, 19, 0)
-	avcodec_get_supported_config(dec->avc.avcctx, codec, AV_CODEC_CONFIG_SAMPLE_FORMAT, 0, (const void **) &dec->avc.sample_fmts, NULL);
-#else
-	dec->avc.sample_fmts = codec->sample_fmts;
-#endif
-
-	for (const enum AVSampleFormat *sfmt = dec->avc.sample_fmts; sfmt && *sfmt != -1; sfmt++)
-		cdbg("supported sample format for input codec %s: %s",
-				codec->name, av_get_sample_fmt_name(*sfmt));
-
-	return NULL;
-}
-
 
 
 decoder_t *decoder_new_fmt(codec_def_t *def, int clockrate, int channels, int ptime,
@@ -272,17 +213,6 @@ gboolean decoder_has_dtx(decoder_t *dec) {
 }
 
 
-void avc_decoder_close(decoder_t *dec) {
-#if LIBAVCODEC_VERSION_INT >= AV_VERSION_INT(56, 1, 0)
-	avcodec_free_context(&dec->avc.avcctx);
-#else
-	avcodec_close(dec->avc.avcctx);
-	av_free(dec->avc.avcctx);
-#endif
-	av_packet_free(&dec->avc.avpkt);
-}
-
-
 void decoder_close(decoder_t *dec) {
 	if (!dec)
 		return;
@@ -297,111 +227,6 @@ void decoder_close(decoder_t *dec) {
 	g_free(dec);
 }
 
-
-int avc_decoder_input(decoder_t *dec, const str *data, GQueue *out) {
-	if (!dec->avc.avpkt)
-		return -1; // decoder shut down
-
-	const char *err;
-	int av_ret = 0;
-
-	dec->avc.avpkt->data = (unsigned char *) data->s;
-	dec->avc.avpkt->size = data->len;
-	dec->avc.avpkt->pts = dec->pts;
-
-	AVFrame *frame = NULL;
-
-	// loop until all input is consumed and all available output has been processed
-	int keep_going;
-	do {
-		keep_going = 0;
-		int got_frame = 0;
-		err = "failed to alloc av frame";
-		frame = av_frame_alloc();
-		if (!frame)
-			goto err;
-
-#if LIBAVCODEC_VERSION_INT >= AV_VERSION_INT(57, 36, 0)
-		if (dec->avc.avpkt->size) {
-			av_ret = avcodec_send_packet(dec->avc.avcctx, dec->avc.avpkt);
-			cdbg("send packet ret %i", av_ret);
-			err = "failed to send packet to avcodec";
-			if (av_ret == 0) {
-				// consumed the packet
-				dec->avc.avpkt->size = 0;
-				keep_going = 1;
-			}
-			else {
-				if (av_ret == AVERROR(EAGAIN))
-					; // try again after reading output
-				else
-					goto err;
-			}
-		}
-
-		av_ret = avcodec_receive_frame(dec->avc.avcctx, frame);
-		cdbg("receive frame ret %i", av_ret);
-		err = "failed to receive frame from avcodec";
-		if (av_ret == 0) {
-			// got a frame
-			keep_going = 1;
-			got_frame = 1;
-		}
-		else {
-			if (av_ret == AVERROR(EAGAIN))
-				; // maybe needs more input now
-			else
-				goto err;
-		}
-#else
-		// only do this if we have any input left
-		if (dec->avc.avpkt->size == 0)
-			break;
-
-		av_ret = avcodec_decode_audio4(dec->avc.avcctx, frame, &got_frame, dec->avc.avpkt);
-		cdbg("decode frame ret %i, got frame %i", av_ret, got_frame);
-		err = "failed to decode audio packet";
-		if (av_ret < 0)
-			goto err;
-		if (av_ret > 0) {
-			// consumed some input
-			err = "invalid return value";
-			if (av_ret > dec->avc.avpkt->size)
-				goto err;
-			dec->avc.avpkt->size -= av_ret;
-			dec->avc.avpkt->data += av_ret;
-			keep_going = 1;
-		}
-		if (got_frame)
-			keep_going = 1;
-#endif
-
-		if (got_frame) {
-			cdbg("raw frame from decoder pts %llu samples %u",
-					(unsigned long long) frame->pts, frame->nb_samples);
-
-#if LIBAVCODEC_VERSION_INT < AV_VERSION_INT(57, 36, 0)
-			frame->pts = frame->pkt_pts;
-#endif
-			if (G_UNLIKELY(frame->pts == AV_NOPTS_VALUE))
-				frame->pts = dec->avc.avpkt->pts;
-			dec->avc.avpkt->pts += frame->nb_samples;
-
-			g_queue_push_tail(out, frame);
-			frame = NULL;
-		}
-	} while (keep_going);
-
-	av_frame_free(&frame);
-	return 0;
-
-err:
-	ilog(LOG_ERR | LOG_FLAG_LIMIT, "Error decoding media packet: %s", err);
-	if (av_ret)
-		ilog(LOG_ERR | LOG_FLAG_LIMIT, "Error returned from libav: %s", av_error(av_ret));
-	av_frame_free(&frame);
-	return -1;
-}
 
 static int __decoder_input_data(decoder_t *dec, const str *data, unsigned long ts, int *ptime,
 		int (*callback)(decoder_t *, AVFrame *, void *u1, void *u2), void *u1, void *u2)
@@ -487,66 +312,8 @@ int decoder_dtx(decoder_t *dec, unsigned long ts, int ptime,
 }
 
 
-static void avlog_ilog(void *ptr, int loglevel, const char *fmt, va_list ap) {
-	char *msg;
-	if (vasprintf(&msg, fmt, ap) <= 0)
-		ilogs(ffmpeg, LOG_ERR | LOG_FLAG_LIMIT, "av_log message dropped");
-	else {
-#ifdef AV_LOG_PANIC
-		// translate AV_LOG_ constants to LOG_ levels
-		if (loglevel >= AV_LOG_VERBOSE)
-			loglevel = LOG_DEBUG;
-		else if (loglevel >= AV_LOG_INFO)
-			loglevel = LOG_NOTICE;
-		else if (loglevel >= AV_LOG_WARNING)
-			loglevel = LOG_WARNING;
-		else if (loglevel >= AV_LOG_ERROR)
-			loglevel = LOG_ERROR;
-		else if (loglevel >= AV_LOG_FATAL)
-			loglevel = LOG_CRIT;
-		else
-			loglevel = LOG_ALERT;
-#else
-		// defuse avlog log levels to be either DEBUG or ERR
-		if (loglevel <= LOG_ERR)
-			loglevel = LOG_ERR;
-		else
-			loglevel = LOG_DEBUG;
-#endif
-		ilogs(ffmpeg, loglevel | LOG_FLAG_LIMIT, "av_log: %s", msg);
-		free(msg);
-	}
-}
-
-
-void avc_def_init(struct codec_def_s *def) {
-	// look up AVCodec structs
-	if (def->avcodec_name_enc)
-		def->encoder = avcodec_find_encoder_by_name(def->avcodec_name_enc);
-	if (def->avcodec_name_dec)
-		def->decoder = avcodec_find_decoder_by_name(def->avcodec_name_dec);
-	if (def->avcodec_id >= 0) {
-		if (!def->encoder)
-			def->encoder = avcodec_find_encoder(def->avcodec_id);
-		if (!def->decoder)
-			def->decoder = avcodec_find_decoder(def->avcodec_id);
-	}
-	// check if we have support if we are supposed to
-	if (def->avcodec_name_enc || def->avcodec_id >= 0) {
-		if (def->encoder)
-			def->support_encoding = 1;
-	}
-	if (def->avcodec_name_dec || def->avcodec_id >= 0) {
-		if (def->decoder)
-			def->support_decoding = 1;
-	}
-}
-
-
 void codeclib_free(void) {
 	t_hash_table_destroy(codecs_by_name_ht);
-	t_hash_table_destroy(generic_ffmpeg_codecs);
-	avformat_network_deinit();
 	cc_cleanup();
 }
 
@@ -618,12 +385,9 @@ void codeclib_init(int print) {
 	avcodec_register_all();
 	avfilter_register_all();
 #endif
-	avformat_network_init();
-	av_log_set_callback(avlog_ilog);
 
 	codecs_by_name_ht = codecs_by_name_new();
-	generic_ffmpeg_codecs = codecs_by_id_alloc_new();
-
+	avc_init();
 	cc_init();
 
 	for (unsigned int i = 0; i < __num_codec_defs; i++) {
@@ -708,101 +472,73 @@ void codeclib_init(int print) {
 
 
 
-static int ptr_cmp(const void *a, const void *b, void *dummy) {
-	if (a < b)
-		return -1;
-	if (a > b)
-		return 1;
-	return 0;
+void packet_sequencer_init(packet_sequencer_t *ps, void (*ffunc)(seq_packet_t *)) {
+	ps->free_func = ffunc;
+	ps->a_seq = -1u;
+	ps->a_nxt = -1u;
 }
-
-void __packet_sequencer_init(packet_sequencer_t *ps, GDestroyNotify ffunc) {
-	ps->packets = g_tree_new_full(ptr_cmp, NULL, NULL, ffunc);
-	ps->seq = -1;
+static void sequencer_packets_clear(packet_sequencer_t *ps) {
+	for (unsigned int i = 0; i < G_N_ELEMENTS(ps->packets); i++) {
+		if (ps->packets[i])
+			ps->free_func(ps->packets[i]);
+		ps->packets[i] = NULL;
+	}
+	ps->n_pks = 0;
+	ps->a_nxt = -1u;
 }
 void packet_sequencer_destroy(packet_sequencer_t *ps) {
-	if (ps->packets)
-		g_tree_destroy(ps->packets);
-	ps->packets = NULL;
-}
-struct tree_searcher {
-	int find_seq,
-	    found_seq;
-};
-static int packet_tree_search(const void *testseq_p, const void *ts_p) {
-	struct tree_searcher *ts = (void *) ts_p;
-	int testseq = GPOINTER_TO_INT(testseq_p);
-	// called as a binary search test function. we're looking for the lowest
-	// seq number that is higher than find_seq. if our test number is too low,
-	// we proceed with higher numbers. if it's too high, we proceed to the lower
-	// numbers, but remember the lowest we've seen along that path.
-	if (G_UNLIKELY(testseq == ts->find_seq)) {
-		// we've struck gold
-		ts->found_seq = testseq;
-		return 0;
-	}
-	if (testseq < ts->find_seq)
-		return 1;
-	// testseq > ts->find_seq
-	if (ts->found_seq == -1 || testseq < ts->found_seq)
-		ts->found_seq = testseq;
-	return -1;
+	sequencer_packets_clear(ps);
 }
 // caller must take care of locking
-static void *__packet_sequencer_next_packet(packet_sequencer_t *ps, int num_wait) {
+static void *__packet_sequencer_next_packet(packet_sequencer_t *ps, unsigned int num_wait) {
 	// see if we have a packet with the correct seq nr in the queue
-	seq_packet_t *packet = g_tree_lookup(ps->packets, GINT_TO_POINTER(ps->seq));
+	unsigned int ix;
+	seq_packet_t *packet = ps->packets[ps->a_idx];
 	if (G_LIKELY(packet != NULL)) {
-		cdbg("returning in-sequence packet (seq %i)", ps->seq);
+		cdbg("returning in-sequence packet (seq %i)", ps->a_seq);
+		ix = ps->a_idx;
 		goto out;
 	}
 
 	// why not? do we have anything? (we should)
-	int nnodes = g_tree_nnodes(ps->packets);
-	if (G_UNLIKELY(nnodes == 0)) {
+	if (G_UNLIKELY(ps->n_pks == 0)) {
 		cdbg("packet queue empty");
 		return NULL;
 	}
-	if (G_LIKELY(nnodes < num_wait)) {
-		cdbg("only %i packets in queue - waiting for more", nnodes);
+	if (G_LIKELY(ps->n_pks < num_wait)) {
+		cdbg("only %i packets in queue - waiting for more", ps->n_pks);
 		return NULL; // need to wait for more
 	}
 
 	// packet was probably lost. search for the next highest seq
-	struct tree_searcher ts = { .find_seq = ps->seq + 1, .found_seq = -1 };
-	packet = g_tree_search(ps->packets, packet_tree_search, &ts);
-	if (packet) {
-		// bullseye
+	if (ps->a_nxt != -1u) {
+		ix = ps->a_nxt;
+		packet = ps->packets[ix];
 		cdbg("lost packet - returning packet with next seq %i", packet->seq);
 		goto out;
 	}
-	if (G_UNLIKELY(ts.found_seq == -1)) {
-		// didn't find anything. seq must have wrapped around. retry
-		// starting from zero
-		ts.find_seq = 0;
-		packet = g_tree_search(ps->packets, packet_tree_search, &ts);
-		if (packet) {
-			cdbg("lost packet - returning packet with next seq %i (after wrap)", packet->seq);
+
+	for (unsigned int i = 0; i < G_N_ELEMENTS(ps->packets); i++) {
+		ix = (ps->a_idx + i) % G_N_ELEMENTS(ps->packets);
+		if (ps->packets[ix]) {
+			packet = ps->packets[ix];
+			cdbg("lost packet - returning packet with next seq %i", packet->seq);
 			goto out;
 		}
-		if (G_UNLIKELY(ts.found_seq == -1))
-			abort();
 	}
 
-	// pull out the packet we found
-	packet = g_tree_lookup(ps->packets, GINT_TO_POINTER(ts.found_seq));
-	if (G_UNLIKELY(packet == NULL))
-		abort();
+	abort();
 
-	cdbg("lost multiple packets - returning packet with next highest seq %i", packet->seq);
-
-out:
-	;
-	uint16_t l = packet->seq - ps->seq;
+out:;
+	uint16_t l = packet->seq - ps->a_seq;
 	ps->lost_count += l;
 
-	g_tree_steal(ps->packets, GINT_TO_POINTER(packet->seq));
-	ps->seq = (packet->seq + 1) & 0xffff;
+	ps->packets[ix] = NULL;
+	ps->n_pks--;
+	ps->a_seq = (packet->seq + 1) & 0xffff;
+	ps->a_idx = (ix + 1) % G_N_ELEMENTS(ps->packets);
+	if (ps->a_nxt == ix)
+		ps->a_nxt = -1u;
 
 	unsigned int ext_seq = ps->roc << 16 | packet->seq;
 	while (ext_seq < ps->ext_seq) {
@@ -820,47 +556,63 @@ void *packet_sequencer_force_next_packet(packet_sequencer_t *ps) {
 	return __packet_sequencer_next_packet(ps, 0);
 }
 
-int packet_sequencer_next_ok(packet_sequencer_t *ps) {
-	if (g_tree_lookup(ps->packets, GINT_TO_POINTER(ps->seq)))
-		return 1;
-	return 0;
+bool packet_sequencer_next_ok(packet_sequencer_t *ps) {
+	if (ps->packets[ps->a_idx])
+		return true;
+	return false;
 }
 
 int packet_sequencer_insert(packet_sequencer_t *ps, seq_packet_t *p) {
 	int ret = 0;
 
 	// check seq for dupes
-	if (G_UNLIKELY(ps->seq == -1)) {
+	if (G_UNLIKELY(ps->a_seq == -1u)) {
 		// first packet we see
-		ps->seq = p->seq;
+		ps->a_seq = p->seq;
 		goto seq_ok;
 	}
 
-	int diff = p->seq - ps->seq;
-	// early packet: p->seq = 200, ps->seq = 150, diff = 50
-	if (G_LIKELY(diff >= 0 && diff < PACKET_SEQ_DUPE_THRES))
+	int diff = p->seq - ps->a_seq;
+	// early packet: p->seq = 200, ps->a_seq = 150, diff = 50
+	// or exact match: p->seq = 200, ps->a_seq = 200, diff = 0
+	if (G_LIKELY(diff >= 0 && diff < G_N_ELEMENTS(ps->packets)))
 		goto seq_ok;
-	// early packet with wrap-around: p->seq = 20, ps->seq = 65530, diff = -65510
-	if (diff < (-0xffff + PACKET_SEQ_DUPE_THRES))
+	// early packet with wrap-around: p->seq = 20, ps->a_seq = 65530, diff = -65510
+	if (diff < (-0xffff + (signed) G_N_ELEMENTS(ps->packets)))
 		goto seq_ok;
 	// recent duplicate: p->seq = 1000, ps->seq = 1080, diff = -80
-	if (diff < 0 && diff > -PACKET_SEQ_DUPE_THRES)
+	if (diff < 0 && diff > -(signed) G_N_ELEMENTS(ps->packets))
 		return -1;
 	// recent duplicate after wrap-around: p->seq = 65530, ps->seq = 30, diff = 65500
-	if (diff > (0xffff - PACKET_SEQ_DUPE_THRES))
+	if (diff > (0xffff - (signed) G_N_ELEMENTS(ps->packets)))
 		return -1;
 
 	// everything else we consider a seq reset
-	ilog(LOG_DEBUG, "Seq reset detected: expected seq %i, received seq %i", ps->seq, p->seq);
-	ps->seq = p->seq;
+	ilog(LOG_DEBUG, "Seq reset detected: expected seq %i, received seq %i", ps->a_seq, p->seq);
+	ps->a_seq = p->seq;
 	ret = 1;
+	sequencer_packets_clear(ps);
 	// seq ok - fall through
-	g_tree_clear(ps->packets);
-seq_ok:
-	if (g_tree_lookup(ps->packets, GINT_TO_POINTER(p->seq)))
+seq_ok:;
+	// slot of this packet
+	unsigned int idx = (ps->a_idx + p->seq - ps->a_seq) % G_N_ELEMENTS(ps->packets);
+	// packet already present?
+	if (ps->packets[idx])
 		return -1;
-	ret = g_tree_nnodes(ps->packets) == 0 ? ret : 2; // indicates an out-of-order packet
-	g_tree_insert(ps->packets, GINT_TO_POINTER(p->seq), p);
+
+	if (ps->a_idx != idx)
+		ret = 2; // indicates an out-of-order packet
+
+	// if not set
+	if (ps->a_nxt == -1u)
+		ps->a_nxt = idx;
+	// or if new idx is less than a_nxt
+	else if ((ps->a_nxt - ps->a_idx) % G_N_ELEMENTS(ps->packets)
+			> (idx - ps->a_idx) % G_N_ELEMENTS(ps->packets))
+		ps->a_nxt = idx;
+
+	ps->packets[idx] = p;
+	ps->n_pks++;
 
 	return ret;
 }
@@ -876,60 +628,6 @@ encoder_t *encoder_new(void) {
 	return ret;
 }
 
-const char *avc_encoder_init(encoder_t *enc, const str *extra_opts) {
-	enc->avc.codec = enc->def->encoder;
-	if (!enc->avc.codec)
-		return "output codec not found";
-
-	enc->avc.avcctx = avcodec_alloc_context3(enc->avc.codec);
-	if (!enc->avc.avcctx)
-		return "failed to alloc codec context";
-
-	enc->actual_format = enc->requested_format;
-
-#if LIBAVCODEC_VERSION_INT >= AV_VERSION_INT(61, 19, 0)
-	avcodec_get_supported_config(enc->avc.avcctx, enc->avc.codec, AV_CODEC_CONFIG_SAMPLE_FORMAT, 0, (const void **) &enc->avc.sample_fmts, NULL);
-#else
-	enc->avc.sample_fmts = enc->avc.codec->sample_fmts;
-#endif
-
-	enc->actual_format.format = -1;
-	for (const enum AVSampleFormat *sfmt = enc->avc.sample_fmts; sfmt && *sfmt != -1; sfmt++) {
-		cdbg("supported sample format for output codec %s: %s",
-				enc->avc.codec->name, av_get_sample_fmt_name(*sfmt));
-		if (*sfmt == enc->requested_format.format)
-			enc->actual_format.format = *sfmt;
-	}
-	if (enc->actual_format.format == -1 && enc->avc.sample_fmts)
-		enc->actual_format.format = enc->avc.sample_fmts[0];
-	cdbg("using output sample format %s for codec %s",
-			av_get_sample_fmt_name(enc->actual_format.format), enc->avc.codec->name);
-
-	SET_CHANNELS(enc->avc.avcctx, enc->actual_format.channels);
-	DEF_CH_LAYOUT(&enc->avc.avcctx->CH_LAYOUT, enc->actual_format.channels);
-	enc->avc.avcctx->sample_rate = enc->actual_format.clockrate;
-	enc->avc.avcctx->sample_fmt = enc->actual_format.format;
-	enc->avc.avcctx->time_base = (AVRational){1,enc->actual_format.clockrate};
-	enc->avc.avcctx->bit_rate = enc->bitrate;
-
-	if (enc->def->set_enc_options)
-		enc->def->set_enc_options(enc, extra_opts);
-
-	int i = avcodec_open2(enc->avc.avcctx, enc->avc.codec, NULL);
-	if (i) {
-		ilog(LOG_ERR | LOG_FLAG_LIMIT, "Error returned from libav: %s", av_error(i));
-		return "failed to open output context";
-	}
-
-	if (enc->avc.avcctx->frame_size)
-		enc->samples_per_frame = enc->avc.avcctx->frame_size;
-	else
-		enc->samples_per_frame = enc->actual_format.clockrate * enc->ptime / 1000;
-
-	enc->samples_per_packet = enc->samples_per_frame;
-
-	return NULL;
-}
 
 int encoder_config(encoder_t *enc, codec_def_t *def, int bitrate, int ptime,
 		const format_t *requested_format, format_t *actual_format)
@@ -1021,16 +719,6 @@ err:
 	return -1;
 }
 
-void avc_encoder_close(encoder_t *enc) {
-	if (enc->avc.avcctx) {
-#if LIBAVCODEC_VERSION_INT < AV_VERSION_INT(61, 0, 0)
-		avcodec_close(enc->avc.avcctx);
-#endif
-		avcodec_free_context(&enc->avc.avcctx);
-	}
-	enc->avc.avcctx = NULL;
-	enc->avc.codec = NULL;
-}
 
 void encoder_close(encoder_t *enc) {
 	if (!enc)
@@ -1052,79 +740,6 @@ void encoder_free(encoder_t *enc) {
 	g_free(enc);
 }
 
-int avc_encoder_input(encoder_t *enc, AVFrame **frame) {
-	int keep_going = 0;
-	int got_packet = 0;
-	int av_ret = 0;
-
-	if (!enc->avc.avcctx)
-		return -1;
-
-#if LIBAVCODEC_VERSION_INT >= AV_VERSION_INT(57, 36, 0)
-	if (*frame) {
-		av_ret = avcodec_send_frame(enc->avc.avcctx, *frame);
-		cdbg("send frame ret %i", av_ret);
-		if (av_ret == 0) {
-			// consumed
-			*frame = NULL;
-			keep_going = 1;
-		}
-		else {
-			if (av_ret == AVERROR(EAGAIN))
-				; // check output and maybe try again
-			else
-				goto err;
-		}
-	}
-
-	av_ret = avcodec_receive_packet(enc->avc.avcctx, enc->avpkt);
-	cdbg("receive packet ret %i", av_ret);
-	if (av_ret == 0) {
-		// got some data
-		keep_going = 1;
-		got_packet = 1;
-	}
-	else {
-		if (av_ret == AVERROR(EAGAIN))
-			; // try again if there's still more input
-		else
-			goto err;
-	}
-#else
-	if (!*frame)
-		return 0;
-
-	av_ret = avcodec_encode_audio2(enc->avc.avcctx, enc->avpkt, *frame, &got_packet);
-	cdbg("encode frame ret %i, got packet %i", av_ret, got_packet);
-	if (av_ret == 0)
-		*frame = NULL; // consumed
-	else
-		goto err;
-	if (got_packet)
-		keep_going = 1;
-#endif
-
-	if (!got_packet)
-		return keep_going;
-
-	cdbg("output avpkt size is %i", (int) enc->avpkt->size);
-	cdbg("output pkt pts/dts is %li/%li", (long) enc->avpkt->pts,
-			(long) enc->avpkt->dts);
-
-	// the encoder may return frames with the same dts multiple consecutive times.
-	// the muxer may not like this, so ensure monotonically increasing dts.
-	if (enc->mux_dts > enc->avpkt->dts)
-		enc->avpkt->dts = enc->mux_dts;
-	if (enc->avpkt->pts < enc->avpkt->dts)
-		enc->avpkt->pts = enc->avpkt->dts;
-
-	return keep_going;
-
-err:
-	if (av_ret)
-		ilog(LOG_ERR | LOG_FLAG_LIMIT, "Error returned from libav: %s", av_error(av_ret));
-	return -1;
-}
 
 int encoder_input_data(encoder_t *enc, AVFrame *frame,
 		int (*callback)(encoder_t *, void *u1, void *u2), void *u1, void *u2)
@@ -1258,21 +873,6 @@ int packetizer_samplestream(AVPacket *pkt, GString *buf, str *input_output, size
 	enc->packet_pts += *duration;
 	return buf->len >= num_bytes ? 1 : 0;
 }
-
-
-int codeclib_set_av_opt_int(encoder_t *enc, const char *opt, int64_t val) {
-	ilog(LOG_DEBUG, "Setting ffmpeg '%s' option for '%s' to %" PRId64,
-			opt, enc->def->rtpname, val);
-
-	int ret = av_opt_set_int(enc->avc.avcctx, opt, val, AV_OPT_SEARCH_CHILDREN);
-	if (!ret)
-		return 0;
-
-	ilog(LOG_WARN, "Failed to set ffmpeg '%s' option for codec '%s' to %" PRId64 ": %s",
-			opt, enc->def->rtpname, val, av_error(ret));
-	return -1;
-}
-
 
 
 void codeclib_key_value_parse(const str *instr, bool need_value,
@@ -1419,46 +1019,5 @@ void frame_fill_dtmf_samples(enum AVSampleFormat fmt, void *samples, unsigned in
 		default:
 			ilog(LOG_ERR | LOG_FLAG_LIMIT, "Unsupported sample format %u", fmt);
 			break;
-	}
-}
-
-
-
-codec_def_t *codec_def_make_generic_av(enum AVCodecID id) {
-	{
-		RWLOCK_R(&generic_ffmpeg_codecs_lock);
-
-		struct codec_def_s *ret = t_hash_table_lookup(generic_ffmpeg_codecs, GINT_TO_POINTER(id));
-		if (ret)
-			return ret;
-	}
-
-	{
-		RWLOCK_W(&generic_ffmpeg_codecs_lock);
-
-		struct codec_def_s *ret = t_hash_table_lookup(generic_ffmpeg_codecs, GINT_TO_POINTER(id));
-		if (ret)
-			return ret;
-
-		const AVCodec *codec = avcodec_find_decoder(id);
-		if (!codec)
-			return NULL;
-
-		ret = g_new(__typeof(*ret), 1);
-		*ret = (__typeof(*ret)) {
-			.rtpname = "generic ffmpeg codec",
-			.rtpname_str = STR_CONST("generic ffmpeg codec"),
-			.avcodec_id = id,
-			.default_clockrate_fact = {1,1},
-			.media_type = MT_AUDIO,
-			.codec_type = &codec_type_avcodec,
-			.decoder = codec,
-			.support_decoding = 1,
-			.support_encoding = 1, // just pretend
-		};
-
-		t_hash_table_insert(generic_ffmpeg_codecs, GINT_TO_POINTER(id), ret);
-
-		return ret;
 	}
 }
