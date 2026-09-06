@@ -4,6 +4,7 @@
 #include "str.h"
 #include "loglib.h"
 #include "resample.h"
+#include "rescale.h"
 #include "rtplib.h"
 #include "dtmflib.h"
 #include "fix_frame_channel_layout.compat"
@@ -56,6 +57,10 @@ TYPED_GHASHTABLE(codecs_by_name, str, struct codec_def_s, str_case_hash, str_cas
 
 static codecs_by_name codecs_by_name_ht;
 
+static int encoder_input_direct(encoder_t *enc, AVFrame *frame,
+		int (*callback)(encoder_t *, void *u1, void *u2), void *u1, void *u2);
+static int encoder_input_fifo(encoder_t *enc, AVFrame *frame,
+		int (*callback)(encoder_t *, void *u1, void *u2), void *u1, void *u2);
 
 
 codec_def_t *codec_find(const str *name, enum media_type type) {
@@ -75,7 +80,12 @@ codec_def_t *codec_get_pcm16(void) {
 decoder_t *decoder_new_fmt(codec_def_t *def, int clockrate, int channels, int ptime,
 		const format_t *resample_fmt)
 {
-	return decoder_new_fmtp(def, clockrate, channels, ptime, resample_fmt, NULL, NULL, NULL);
+	return decoder_new_fmtp(def,
+			&(format_t) {
+				.clockrate = clockrate,
+				.channels = channels,
+			},
+			ptime, resample_fmt, NULL, NULL, NULL);
 }
 
 bool codec_parse_fmtp(codec_def_t *def, struct rtp_codec_format *fmtp, const str *fmtp_string,
@@ -110,7 +120,7 @@ bool codec_parse_fmtp(codec_def_t *def, struct rtp_codec_format *fmtp, const str
 	return ret;
 }
 
-decoder_t *decoder_new_fmtp(codec_def_t *def, int clockrate, int channels, int ptime,
+decoder_t *decoder_new_fmtp(codec_def_t *def, const format_t *src_fmt, int ptime,
 		const format_t *resample_fmt,
 		struct rtp_codec_format *fmtp, const str *fmtp_string,
 		const str *extra_opts)
@@ -126,9 +136,10 @@ decoder_t *decoder_new_fmtp(codec_def_t *def, int clockrate, int channels, int p
 
 	ret->def = def;
 	ret->clockrate_fact = def->default_clockrate_fact;
-	format_init(&ret->in_format);
-	ret->in_format.channels = channels;
-	ret->in_format.clockrate = clockrate;
+
+	ret->in_format = *src_fmt;
+	ret->in_format.format = -1;
+	ret->in_format.pix_fmt = -1;
 
 	// output defaults to same as input
 	ret->dest_format = ret->in_format;
@@ -143,6 +154,8 @@ decoder_t *decoder_new_fmtp(codec_def_t *def, int clockrate, int channels, int p
 		def->select_decoder_format(ret, fmtp);
 
 	ret->in_format.clockrate = fraction_mult(ret->in_format.clockrate, &ret->clockrate_fact);
+	ret->in_format.time_base = fraction_mult(ret->in_format.time_base, &ret->clockrate_fact);
+
 	ret->dec_out_format = ret->in_format;
 
 	if (ptime > 0)
@@ -224,11 +237,14 @@ void decoder_close(decoder_t *dec) {
 	decoder_switch_dtx(dec, -1);
 
 	resample_shutdown(&dec->resampler);
+	rescale_shutdown(&dec->rescaler);
+
 	g_free(dec);
 }
 
 
 static int __decoder_input_data(decoder_t *dec, const str *data, unsigned long ts, int *ptime,
+		bool mark,
 		int (*callback)(decoder_t *, AVFrame *, void *u1, void *u2), void *u1, void *u2)
 {
 	frame_q frames = TYPED_GQUEUE_INIT;
@@ -239,7 +255,7 @@ static int __decoder_input_data(decoder_t *dec, const str *data, unsigned long t
 	if (!data && (!dec->dtx.do_dtx || !ptime))
 		return 0;
 
-	ts = fraction_mult(ts, &dec->clockrate_fact);
+	ts = fraction_multl(ts, &dec->clockrate_fact);
 
 	cdbg("%p dec pts %llu rtp_ts %llu incoming ts %lu", dec, (unsigned long long) dec->pts,
 			(unsigned long long) dec->rtp_ts, (unsigned long) ts);
@@ -263,52 +279,73 @@ static int __decoder_input_data(decoder_t *dec, const str *data, unsigned long t
 	dec->rtp_ts = ts;
 
 	if (data)
-		dec->def->codec_type->decoder_input(dec, data, &frames);
+		dec->def->codec_type->decoder_input(dec, data, &frames, mark);
 	else
 		dec->dtx.do_dtx(dec, &frames, *ptime);
 
-	AVFrame *frame;
 	int ret = 0;
-	unsigned long samples = 0;
-	while ((frame = t_queue_pop_head(&frames))) {
-		samples += frame->nb_samples;
-		dec->dec_out_format.format = frame->format;
-		AVFrame *rsmp_frame = resample_frame(&dec->resampler, frame, &dec->dest_format);
-		if (!rsmp_frame) {
-			ilog(LOG_ERR | LOG_FLAG_LIMIT, "Resampling failed");
-			ret = -1;
-		}
-		else {
-			if (callback(dec, rsmp_frame, u1, u2))
-				ret = -1;
-		}
-		if (rsmp_frame != frame)
-			av_frame_free(&frame);
-	}
 
-	if (ptime)
-		*ptime = samples * 1000L / dec->in_format.clockrate;
+	if (dec->def->media_type == MT_AUDIO) {
+		AVFrame *frame;
+		unsigned long samples = 0;
+		while ((frame = t_queue_pop_head(&frames))) {
+			samples += frame->nb_samples;
+			dec->dec_out_format.format = frame->format;
+			AVFrame *rsmp_frame = resample_frame(&dec->resampler, frame, &dec->dest_format);
+			if (!rsmp_frame) {
+				ilog(LOG_ERR | LOG_FLAG_LIMIT, "Resampling failed");
+				ret = -1;
+			}
+			else {
+				if (callback(dec, rsmp_frame, u1, u2))
+					ret = -1;
+			}
+			if (rsmp_frame != frame)
+				av_frame_free(&frame);
+		}
+
+		if (ptime)
+			*ptime = samples * 1000L / dec->in_format.clockrate;
+	}
+	else { // MT_VIDEO
+		AVFrame *frame;
+		while ((frame = t_queue_pop_head(&frames))) {
+			AVFrame *rsmp_frame = rescale_frame(&dec->rescaler, frame, &dec->dest_format);
+			if (!rsmp_frame) {
+				ilog(LOG_ERR | LOG_FLAG_LIMIT, "Rescaling failed");
+				ret = -1;
+			}
+			else {
+				if (callback(dec, rsmp_frame, u1, u2))
+					ret = -1;
+			}
+			if (rsmp_frame != frame)
+				av_frame_free(&frame);
+		}
+	}
 
 	return ret;
 }
 int decoder_input_data(decoder_t *dec, const str *data, unsigned long ts,
+		bool mark,
 		int (*callback)(decoder_t *, AVFrame *, void *u1, void *u2), void *u1, void *u2)
 {
 	if (!data || !data->s || !data->len)
 		return 0;
-	return __decoder_input_data(dec, data, ts, NULL, callback, u1, u2);
+	return __decoder_input_data(dec, data, ts, NULL, mark, callback, u1, u2);
 }
 int decoder_input_data_ptime(decoder_t *dec, const str *data, unsigned long ts, int *ptime,
+		bool mark,
 		int (*callback)(decoder_t *, AVFrame *, void *u1, void *u2), void *u1, void *u2)
 {
 	if (!data || !data->s || !data->len)
 		return 0;
-	return __decoder_input_data(dec, data, ts, ptime, callback, u1, u2);
+	return __decoder_input_data(dec, data, ts, ptime, mark, callback, u1, u2);
 }
 int decoder_dtx(decoder_t *dec, unsigned long ts, int ptime,
 		int (*callback)(decoder_t *, AVFrame *, void *u1, void *u2), void *u1, void *u2)
 {
-	return __decoder_input_data(dec, NULL, ts, &ptime, callback, u1, u2);
+	return __decoder_input_data(dec, NULL, ts, &ptime, false, callback, u1, u2);
 }
 
 
@@ -398,10 +435,20 @@ void codeclib_init(int print) {
 			def->default_clockrate_fact.div = 1;
 		if (!def->default_ptime)
 			def->default_ptime = -1;
-		if (!def->default_clockrate)
-			def->default_clockrate = -1;
-		if (!def->default_channels)
-			def->default_channels = -1;
+		if (!def->default_clockrate) {
+			if (def->media_type == MT_VIDEO)
+				def->default_clockrate = 90000;
+			else
+				def->default_clockrate = -1;
+		}
+		if (!def->default_channels) {
+			if (def->media_type == MT_VIDEO)
+				def->default_channels = 1;
+			else
+				def->default_channels = -1;
+		}
+		if (!def->default_fps && def->media_type == MT_VIDEO)
+			def->default_fps = 30;
 
 		// init RFC-related info
 		const struct rtp_payload_type *pt = rtp_get_rfc_codec(&def->rtpname_str);
@@ -425,8 +472,10 @@ void codeclib_init(int print) {
 
 		if (print) {
 			if (def->support_encoding && def->support_decoding) {
-				if (def->default_channels > 0 && def->default_clockrate >= 0)
-					printf("%20s: fully supported\n", def->rtpname);
+				if (def->media_type == MT_AUDIO && def->default_channels > 0 && def->default_clockrate >= 0)
+					printf("%20s: fully supported (audio)\n", def->rtpname);
+				else if (def->media_type == MT_VIDEO && def->default_width > 0 && def->default_height >= 0)
+					printf("%20s: fully supported (video)\n", def->rtpname);
 				else
 					printf("%20s: codec supported but lacks RTP definition\n", def->rtpname);
 			}
@@ -653,6 +702,7 @@ int encoder_config_fmtp(encoder_t *enc, codec_def_t *def, int bitrate, int ptime
 		def->select_encoder_format(enc, &requested_format, input_format, fmtp);
 
 	requested_format.clockrate = fraction_mult(requested_format.clockrate, &enc->clockrate_fact);
+	requested_format.time_base = fraction_mult(requested_format.time_base, &enc->clockrate_fact);
 
 	// anything to do?
 	if (G_LIKELY(format_eq(&requested_format, &enc->requested_format))) {
@@ -678,6 +728,9 @@ int encoder_config_fmtp(encoder_t *enc, codec_def_t *def, int bitrate, int ptime
 	enc->ptime = ptime;
 	enc->bitrate = bitrate;
 
+	if (def->packetizer->init)
+		def->packetizer->init(enc);
+
 	err = def->codec_type->encoder_init ? def->codec_type->encoder_init(enc, extra_opts) : 0;
 	if (err)
 		goto err;
@@ -685,7 +738,9 @@ int encoder_config_fmtp(encoder_t *enc, codec_def_t *def, int bitrate, int ptime
 // output frame and fifo
 	enc->frame = av_frame_alloc();
 
-	if (enc->actual_format.format != -1 && enc->actual_format.clockrate > 0) {
+	enc->input_fn = encoder_input_direct;
+
+	if (def->media_type == MT_AUDIO && enc->actual_format.format != -1 && enc->actual_format.clockrate > 0) {
 		enc->frame->nb_samples = enc->samples_per_frame ? : 256;
 		enc->frame->format = enc->actual_format.format;
 		enc->frame->sample_rate = enc->actual_format.clockrate;
@@ -695,12 +750,14 @@ int encoder_config_fmtp(encoder_t *enc, codec_def_t *def, int bitrate, int ptime
 
 		enc->fifo = av_audio_fifo_alloc(enc->frame->format, enc->actual_format.channels,
 				enc->frame->nb_samples);
+		enc->input_fn = encoder_input_fifo;
 
 		ilog(LOG_DEBUG, "Initialized encoder with frame size %u samples", enc->frame->nb_samples);
 	}
 	else
 		ilog(LOG_DEBUG, "Initialized encoder without frame buffer");
 
+	enc->frame_idx = ssl_random();
 
 done:
 	if (actual_format)
@@ -717,8 +774,12 @@ err:
 void encoder_close(encoder_t *enc) {
 	if (!enc)
 		return;
-	if (enc->def && enc->def->codec_type && enc->def->codec_type->encoder_close)
-		enc->def->codec_type->encoder_close(enc);
+	if (enc->def) {
+		if (enc->def->codec_type && enc->def->codec_type->encoder_close)
+			enc->def->codec_type->encoder_close(enc);
+		if (enc->def->packetizer->destroy)
+			enc->def->packetizer->destroy(enc);
+	}
 	format_init(&enc->requested_format);
 	format_init(&enc->actual_format);
 	av_audio_fifo_free(enc->fifo);
@@ -735,7 +796,7 @@ void encoder_free(encoder_t *enc) {
 }
 
 
-int encoder_input_data(encoder_t *enc, AVFrame *frame,
+static int encoder_input_direct(encoder_t *enc, AVFrame *frame,
 		int (*callback)(encoder_t *, void *u1, void *u2), void *u1, void *u2)
 {
 	enc->avpkt->size = 0;
@@ -753,7 +814,7 @@ int encoder_input_data(encoder_t *enc, AVFrame *frame,
 		if (enc->avpkt->size) {
 			// don't rely on the encoder producing steady timestamps,
 			// instead keep track of them ourselves based on the returned
-			// frame duration
+			// frame duration (for audio)
 			enc->avpkt->pts = enc->next_pts;
 
 			if (enc->def->codec_type->encoder_got_packet)
@@ -761,7 +822,7 @@ int encoder_input_data(encoder_t *enc, AVFrame *frame,
 
 			callback(enc, u1, u2);
 
-			enc->next_pts += enc->avpkt->duration;
+			enc->next_pts += enc->avpkt->duration; // zero for video
 			enc->mux_dts = enc->avpkt->dts + 1; // min next expected dts
 
 			av_packet_unref(enc->avpkt);
@@ -787,7 +848,7 @@ static int encoder_fifo_flush(encoder_t *enc,
 		cdbg("output fifo pts %lu",(unsigned long) enc->fifo_pts);
 		enc->frame->pts = enc->fifo_pts;
 
-		encoder_input_data(enc, enc->frame, callback, u1, u2);
+		encoder_input_direct(enc, enc->frame, callback, u1, u2);
 
 		enc->fifo_pts += enc->frame->nb_samples;
 	}
@@ -795,9 +856,12 @@ static int encoder_fifo_flush(encoder_t *enc,
 	return 0;
 }
 
-int encoder_input_fifo(encoder_t *enc, AVFrame *frame,
+static int encoder_input_fifo(encoder_t *enc, AVFrame *frame,
 		int (*callback)(encoder_t *, void *u1, void *u2), void *u1, void *u2)
 {
+	if (!frame)
+		return encoder_input_direct(enc, frame, callback, u1, u2);
+
 	AVFrame *rsmp_frame = resample_frame(&enc->resampler, frame, &enc->actual_format);
 	if (!rsmp_frame) {
 		ilog(LOG_ERR | LOG_FLAG_LIMIT, "Resampling failed");
@@ -812,8 +876,8 @@ int encoder_input_fifo(encoder_t *enc, AVFrame *frame,
 }
 
 
-int packetizer_passthrough(AVPacket *pkt, GString *buf, str *output, size_t num_bytes, encoder_t *enc,
-		int64_t *__restrict pts, int64_t *__restrict duration)
+static int packetizer_passthrough_fn(AVPacket *pkt, str *output, size_t num_bytes, encoder_t *enc,
+		int64_t *__restrict pts, int64_t *__restrict duration, bool *mark)
 {
 	if (!pkt)
 		return -1;
@@ -829,11 +893,18 @@ int packetizer_passthrough(AVPacket *pkt, GString *buf, str *output, size_t num_
 	return 0;
 }
 
+packetizer_t packetizer_passthrough = {
+	.fn = packetizer_passthrough_fn,
+};
+
+
 // returns: -1 = not enough data, nothing returned; 0 = returned a packet;
 // 1 = returned a packet and there's more
-int packetizer_samplestream(AVPacket *pkt, GString *buf, str *input_output, size_t num_bytes,
-		encoder_t *enc, int64_t *__restrict pts, int64_t *__restrict duration)
+static int packetizer_samplestream_fn(AVPacket *pkt, str *input_output, size_t num_bytes,
+		encoder_t *enc, int64_t *__restrict pts, int64_t *__restrict duration, bool *mark)
 {
+	GString *buf = enc->sample_buffer;
+
 	// avoid moving buffers around if possible:
 	// most common case: new input packet has just enough (or more) data as what we need
 	if (G_LIKELY(pkt && buf->len == 0 && pkt->size >= num_bytes)) {
@@ -844,7 +915,7 @@ int packetizer_samplestream(AVPacket *pkt, GString *buf, str *input_output, size
 		if (pkt->size > num_bytes) {
 			g_string_append_len(buf, (char *) pkt->data + num_bytes,
 					pkt->size - num_bytes);
-			*duration = fraction_mult(num_bytes * 8, &enc->clockrate_fact)
+			*duration = fraction_multl(num_bytes * 8, &enc->clockrate_fact)
 				/ enc->def->bits_per_sample;
 			enc->packet_pts = pkt->pts + *duration;
 		}
@@ -863,13 +934,28 @@ int packetizer_samplestream(AVPacket *pkt, GString *buf, str *input_output, size
 	g_string_erase(buf, 0, num_bytes);
 	// adjust output pts
 	*pts = enc->packet_pts;
-	*duration = fraction_mult(num_bytes * 8, &enc->clockrate_fact) / enc->def->bits_per_sample;
+	*duration = fraction_multl(num_bytes * 8, &enc->clockrate_fact) / enc->def->bits_per_sample;
 	enc->packet_pts += *duration;
 	return buf->len >= num_bytes ? 1 : 0;
 }
 
+void packetizer_buffered_init(encoder_t *enc) {
+	enc->sample_buffer = g_string_sized_new(256);
+}
 
-void codeclib_key_value_parse(const str *instr, bool need_value,
+void packetizer_buffered_destroy(encoder_t *enc) {
+	g_string_free(enc->sample_buffer, true);
+}
+
+
+packetizer_t packetizer_samplestream = {
+	.init = packetizer_buffered_init,
+	.fn = packetizer_samplestream_fn,
+	.destroy = packetizer_buffered_destroy,
+};
+
+
+void codeclib_key_value_parse(const str *instr,
 		void (*cb)(str *key, str *value, void *data), void *data)
 {
 	if (!instr || !instr->s)
@@ -879,11 +965,8 @@ void codeclib_key_value_parse(const str *instr, bool need_value,
 	str s = *instr;
 	str key, value;
 	while (str_token_sep(&value, &s, ';')) {
-		if (!str_token(&key, &value, '=')) {
-			if (need_value)
-				continue;
-			value = STR_NULL;
-		}
+		if (!str_token(&key, &value, '='))
+			continue;
 
 		// truncate whitespace
 		while (key.len && key.s[0] == ' ')
@@ -948,7 +1031,8 @@ static int cn_append_frame(decoder_t *dec, AVFrame *f, void *u1, void *u2) {
 static int generic_cn_dtx(decoder_t *dec, frame_q *out, int ptime) {
 	dec->dtx.cn.cn_dec->ptime = ptime;
 	return decoder_input_data(dec->dtx.cn.cn_dec, dec->dtx.cn.cn_payload,
-			dec->rtp_ts, cn_append_frame, out, NULL);
+			dec->rtp_ts, false,
+			cn_append_frame, out, NULL);
 }
 
 static int generic_cn_dtx_init(decoder_t *dec) {

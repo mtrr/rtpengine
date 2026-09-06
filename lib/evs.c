@@ -291,7 +291,7 @@ static const int evs_mode_bits[2][16] = {
 };
 
 
-static int evs_decoder_input(decoder_t *dec, const str *data, frame_q *out) {
+static int evs_decoder_input(decoder_t *dec, const str *data, frame_q *out, bool mark) {
 	str input = *data;
 	const char *err = NULL;
 
@@ -474,12 +474,12 @@ static unsigned int str_to_i_k(str *s) {
 	str intg;
 	str frac = *s;
 	if (str_token(&intg, &frac, '.')) {
-		unsigned int ret = str_to_i(s, 0) * 1000;
+		unsigned int ret = str_to_u(&intg, 0) * 1000;
 		if (frac.len > 1) // at most one decimal digit
 			frac.len = 1;
-		return ret + str_to_i(&frac, 0) * 100;
+		return ret + str_to_u(&frac, 0) * 100;
 	}
-	return str_to_i(s, 0) * 1000;
+	return str_to_u(s, 0) * 1000;
 }
 
 
@@ -658,7 +658,7 @@ static bool evs_format_parse(struct rtp_codec_format *f, const str *fmtp) {
 	f->parsed.evs.max_bw_recv = EVS_BW_UNSPEC;
 	f->parsed.evs.min_bw_recv = EVS_BW_UNSPEC;
 
-	codeclib_key_value_parse(fmtp, true, evs_parse_format_cb, &f->parsed);
+	codeclib_key_value_parse(fmtp, evs_parse_format_cb, &f->parsed);
 	return true;
 }
 static void evs_format_answer(struct rtp_payload_type *p, const struct rtp_payload_type *src) {
@@ -1282,7 +1282,7 @@ static const codec_def_t evs = {
 	.format_print = evs_format_print,
 	.format_answer = evs_format_answer,
 	.select_encoder_format = evs_select_encoder_format,
-	.packetizer = packetizer_passthrough,
+	.packetizer = &packetizer_passthrough,
 	.bits_per_sample = 1,
 	.evs = 1,
 	.media_type = MT_AUDIO,

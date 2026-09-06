@@ -35,15 +35,6 @@ typedef enum {
 } mp_cached_code;
 
 #ifdef WITH_TRANSCODING
-static bool media_player_play_file(struct media_player *mp, media_player_opts_t opts);
-static bool media_player_play_blob(struct media_player *mp, media_player_opts_t opts);
-static bool media_player_play_db(struct media_player *mp, media_player_opts_t opts);
-static bool media_player_add_file(struct media_player *mp, media_player_opts_t opts);
-static bool media_player_add_blob(struct media_player *mp, media_player_opts_t opts);
-static bool media_player_add_db(struct media_player *mp, media_player_opts_t opts);
-#endif
-
-#ifdef WITH_TRANSCODING
 static struct timerthread media_player_thread;
 static __thread MYSQL *mysql_conn;
 
@@ -52,7 +43,7 @@ struct media_player_cache_packet;
 static void cache_packet_free(struct media_player_cache_packet *p);
 TYPED_GPTRARRAY_FULL(cache_packet_arr, struct media_player_cache_packet, cache_packet_free)
 
-static void __media_player_set_opts(struct media_player *mp, media_player_opts_t opts);
+static void __media_player_set_opts(struct media_player *mp, const media_player_opts_t *opts);
 
 struct media_player_cache_index {
 	struct media_player_content_index index;
@@ -130,7 +121,10 @@ static GQueue media_player_db_media_ids = G_QUEUE_INIT;
 
 static bool media_player_read_packet(struct media_player *mp);
 static mp_cached_code __media_player_add_blob_id(struct media_player *mp,
-		media_player_opts_t opts,
+		const media_player_opts_t *opts,
+		const rtp_payload_type *dst_pt);
+static mp_cached_code __media_player_add_db(struct media_player *mp,
+		media_player_opts_t *opts,
 		const rtp_payload_type *dst_pt);
 
 static int media_player_read_first_frame(struct media_player *mp);
@@ -189,7 +183,6 @@ static void media_player_shutdown(struct media_player *mp) {
 	if (mp->opts.block_egress && mp->media)
 		MEDIA_CLEAR(mp->media, BLOCK_EGRESS);
 
-	mp->media = NULL;
 	media_player_coder_shutdown(&mp->coder);
 
 	if (mp->kernel_idx != KERNEL_IDX_NONE)
@@ -238,7 +231,7 @@ static void __media_player_free(struct media_player *mp) {
 
 
 // call->master_lock held in W
-void media_player_new(struct media_player **mpp, struct call_monologue *ml, struct ssrc_entry_call *prev_ssrc,
+void media_player_new(struct media_player **mpp, struct call_media *media, struct ssrc_entry_call *prev_ssrc,
 		media_player_opts_t *opts)
 {
 #ifdef WITH_TRANSCODING
@@ -257,8 +250,8 @@ void media_player_new(struct media_player **mpp, struct call_monologue *ml, stru
 		mp->kernel_idx = KERNEL_IDX_NONE;
 
 		mp->run_func = media_player_read_packet; // default
-		mp->call = obj_get(ml->call);
-		mp->ml = ml;
+		mp->call = obj_get(media->call);
+		mp->media = media;
 		if (prev_ssrc)
 			mp->seq = atomic_get_na(&prev_ssrc->stats->ext_seq) + 1;
 		else
@@ -268,7 +261,7 @@ void media_player_new(struct media_player **mpp, struct call_monologue *ml, stru
 
 	/* add opts if given */
 	if (opts)
-		__media_player_set_opts(mp, *opts);
+		__media_player_set_opts(mp, opts);
 
 	if (!mp->coder.pkt) {
 		mp->coder.pkt = av_packet_alloc();
@@ -322,10 +315,8 @@ static void send_timer_rtcp(struct send_timer *st, struct ssrc_entry_call *ssrc_
 }
 
 struct async_send_req {
-	struct uring_req req; // must be first
+	struct uring_req_sendmsg req; // must be first, followed by iov
 	struct iovec iov;
-	struct msghdr msg;
-	struct sockaddr_storage sin;
 	void *buf;
 };
 static void async_send_req_free(struct uring_req *p, int32_t res, uint32_t flags) {
@@ -359,17 +350,35 @@ static bool __send_timer_send_1(struct rtp_header *rh, struct packet_stream *sin
 				FMT_M(endpoint_print_buf(&sink->endpoint)));
 
 	struct async_send_req req_s;
-	struct async_send_req *req = uring_alloc(&req_s, async_send_req_free);
+	struct async_send_req *req = uring_alloc_sendmsg(&req_s, async_send_req_free);
 	req->iov = (__typeof(req->iov)) {
 		.iov_base = cp->s.s,
 		.iov_len = cp->s.len,
 	};
-	req->msg = (__typeof(req->msg)) {
+	req->req.mh = (__typeof(req->req.mh)) {
 		.msg_iov = &req->iov,
 		.msg_iovlen = 1,
 	};
 	req->buf = bufferpool_ref(cp->s.s);
-	uring_methods.sendmsg(&sink_fd->socket, &req->msg, &sink->endpoint, &req->sin, &req->req);
+
+	if (rtpe_poller_isblocked(sink_fd->poller, GINT_TO_POINTER(sink_fd->socket.fd))) {
+		uring_sendmsg_prepare(&sink_fd->socket, &sink->endpoint, &req->req);
+		t_queue_push_tail(&sink_fd->send_q, uring_dup_sendmsg(req));
+	}
+	else {
+		ssize_t ret = uring_sendmsg_fail(&sink_fd->socket, &sink->endpoint, &req->req);
+		if (ret < 0) {
+			if (errno == EAGAIN || errno == EWOULDBLOCK) {
+				rtpe_poller_blocked(sink_fd->poller, GINT_TO_POINTER(sink_fd->socket.fd));
+				t_queue_push_tail(&sink_fd->send_q, uring_dup_sendmsg(req));
+			}
+			else {
+				ilog(LOG_WARN | LOG_FLAG_LIMIT, "Error returned from OS while sending media packet: %s",
+						strerror(errno));
+				async_send_req_free(&req->req.req, 0, 0);
+			}
+		}
+	}
 
 	if (sink->call->recording && (rtpe_config.rec_egress || rtpe_config.rec_both)) {
 		// fill in required members
@@ -491,20 +500,31 @@ typedef union {
 
 static void media_player_coder_add_packet(struct media_player_coder *c,
 		void (*fn)(media_player_coder_add_packet_arg p, char *buf, size_t len,
-		int64_t us_dur, unsigned long long pts), media_player_coder_add_packet_arg p) {
+		int64_t us_dur, int64_t pts), media_player_coder_add_packet_arg p)
+{
 	// scale pts and duration according to sample rate
 
-	int64_t duration_scaled = c->pkt->duration * c->avstream->codecpar->sample_rate
-		* c->avstream->time_base.num / c->avstream->time_base.den;
-	unsigned long long pts_scaled = c->pkt->pts * c->avstream->codecpar->sample_rate
+	int64_t srate = c->handler->source_pt.clock_rate;
+	int64_t pts_scaled = c->pkt->pts * srate
 		* c->avstream->time_base.num / c->avstream->time_base.den;
 
-	int64_t us_dur = c->pkt->duration * 1000000LL * c->avstream->time_base.num
+	int64_t duration = c->pkt->duration;
+
+	// adjust for drift caused by rounding in the duration
+	int64_t pts_drift = c->pkt->pts - c->next_pts;
+	duration += pts_drift;
+	c->next_pts = c->pkt->pts + duration;
+
+	int64_t duration_scaled = duration * c->avstream->codecpar->sample_rate
+		* c->avstream->time_base.num / c->avstream->time_base.den;
+
+	int64_t us_dur = duration * 1000000LL * c->avstream->time_base.num
 		/ c->avstream->time_base.den;
-	ilog(LOG_DEBUG, "read media packet: pts %llu duration %lli (scaled %llu/%" PRId64 ", %" PRId64 " us), "
+
+	ilog(LOG_DEBUG, "read media packet: pts %llu duration %" PRId64 " (scaled %" PRId64 "/%" PRId64 ", %" PRId64 " us), "
 			"sample rate %i, time_base %i/%i",
 			(unsigned long long) c->pkt->pts,
-			(long long) c->pkt->duration,
+			duration,
 			pts_scaled,
 			duration_scaled,
 			us_dur,
@@ -669,7 +689,7 @@ static void media_player_cached_reader_start(struct media_player *mp, str_case_v
 	struct media_player_cache_entry *entry = mp->cache_entry;
 	const rtp_payload_type *dst_pt = &entry->coder.handler->dest_pt;
 
-	__media_player_set_opts(mp, mp->opts);
+	__media_player_set_opts(mp, &mp->opts);
 
 	if (entry->kernel_idx != KERNEL_IDX_NONE) {
 		media_player_kernel_player_start(mp);
@@ -781,7 +801,7 @@ static bool media_player_cache_get_entry(struct media_player *mp,
 }
 
 static void media_player_cache_packet(struct media_player_cache_entry *entry, char *buf, size_t len,
-		int64_t us_dur, unsigned long long pts)
+		int64_t us_dur, int64_t pts)
 {
 	// synthesise fake RTP header and media_packet context
 
@@ -932,7 +952,7 @@ static rtp_payload_type *media_player_get_dst_pt(struct media_player *mp) {
 	for (__auto_type l = mp->media->codecs.codec_prefs.head; l; l = l->next) {
 		dst_pt = l->data;
 		ensure_codec_def(dst_pt, mp->media);
-		if (codec_def_supported(dst_pt->codec_def) && !dst_pt->codec_def->supplemental)
+		if (codec_supported(dst_pt) && !dst_pt->codec_def->supplemental)
 			goto found;
 		dst_pt = NULL;
 	}
@@ -1032,25 +1052,31 @@ static int __ensure_codec_handler(struct media_player *mp, const rtp_payload_typ
 
 	// synthesise rtp payload type
 	rtp_payload_type src_pt = { .payload_type = -1 };
-	src_pt.codec_def = codec_def_make_generic_av(mp->coder.avstream->codecpar->codec_id);
+	src_pt.codec_def = codec_def_make_generic_av(mp->coder.avstream->codecpar->codec_id, mp->media->type_id);
 	if (!src_pt.codec_def || !src_pt.codec_def->support_decoding) {
 		ilog(LOG_ERR, "Attempting to play media from an unsupported file format/codec");
 		return -1;
 	}
 
-	if (!GET_CHANNELS(mp->coder.avstream->codecpar) || !mp->coder.avstream->codecpar->sample_rate)
-		__probe_format(mp);
+	if (mp->media->type_id == MT_AUDIO) {
+		if (!GET_CHANNELS(mp->coder.avstream->codecpar) || !mp->coder.avstream->codecpar->sample_rate)
+			__probe_format(mp);
 
-	if (!GET_CHANNELS(mp->coder.avstream->codecpar) || !mp->coder.avstream->codecpar->sample_rate) {
-		ilog(LOG_ERR, "Unrecognised audio format, cannot do playback");
-		return -1;
+		if (!GET_CHANNELS(mp->coder.avstream->codecpar) || !mp->coder.avstream->codecpar->sample_rate) {
+			ilog(LOG_ERR, "Unrecognised media format, cannot do playback");
+			return -1;
+		}
+
 	}
+	// XXX verify video codec parameters?
 
 	src_pt.encoding = src_pt.codec_def->rtpname_str;
 	src_pt.channels = GET_CHANNELS(mp->coder.avstream->codecpar);
 	src_pt.clock_rate = mp->coder.avstream->codecpar->sample_rate;
+	src_pt.width = mp->coder.avstream->codecpar->width;
+	src_pt.height = mp->coder.avstream->codecpar->height;
 
-	codec_init_payload_type(&src_pt, MT_AUDIO);
+	codec_init_payload_type(&src_pt, mp->media->type_id);
 
 	if (__media_player_setup_internal(mp, &src_pt, dst_pt, codec_set))
 		return -1;
@@ -1065,7 +1091,7 @@ static int __ensure_codec_handler(struct media_player *mp, const rtp_payload_typ
 
 // appropriate lock must be held
 void media_player_add_packet(struct media_player *mp, char *buf, size_t len,
-		int64_t us_dur, unsigned long long pts)
+		int64_t us_dur, int64_t pts)
 {
 	// synthesise fake RTP header and media_packet context
 
@@ -1140,7 +1166,19 @@ static bool media_player_read_packet(struct media_player *mp) {
 	if (!mp->coder.fmtctx)
 		return true;
 
-	int ret = av_read_frame(mp->coder.fmtctx, mp->coder.pkt);
+	int ret;
+
+	while (true) {
+		ret = av_read_frame(mp->coder.fmtctx, mp->coder.pkt);
+
+		if (ret != 0)
+			break;
+		if (mp->coder.pkt->stream_index == mp->coder.avstream->index)
+			break;
+
+		av_packet_unref(mp->coder.pkt);
+	}
+
 	if (ret < 0) {
 		if (ret == AVERROR_EOF) {
 			/* Duration counter cannot underflow and is always aligned to 0 when used.
@@ -1195,8 +1233,8 @@ static bool media_player_read_packet(struct media_player *mp) {
 
 
 // call->master_lock held in W
-void media_player_set_media(struct media_player *mp, struct call_media *media) {
-	mp->media = media;
+void media_player_set_sink(struct media_player *mp) {
+	struct call_media *media = mp->media;
 	if (media->streams.head) {
 		mp->sink.sink = media->streams.head->data;
 		sink_handler_set_generic(&mp->sink);
@@ -1216,26 +1254,7 @@ void media_player_set_media(struct media_player *mp, struct call_media *media) {
 // call->master_lock held in W
 // returns destination payload type, or NULL on failure
 static const rtp_payload_type *media_player_play_setup(struct media_player *mp) {
-	// find call media suitable for playback
-	struct call_media *media;
-	for (unsigned int i = 0; i < mp->ml->medias->len; i++) {
-		media = mp->ml->medias->pdata[i];
-		if (media->type_id != MT_AUDIO)
-			continue;
-		/* moh allows inactive */
-		if (!mp->opts.moh && !MEDIA_ISSET(media, SEND))
-			continue;
-		if (media->streams.length == 0)
-			continue;
-		goto found;
-	}
-	media = NULL;
-found:
-	if (!media) {
-		ilog(LOG_ERR, "No suitable SDP section for media playback");
-		return NULL;
-	}
-	media_player_set_media(mp, media);
+	media_player_set_sink(mp);
 	return media_player_get_dst_pt(mp);
 }
 
@@ -1254,19 +1273,36 @@ static bool media_player_play_start(struct media_player *mp, const rtp_payload_t
 	int ret = 0;
 
 	// needed to have usable duration for some formats. ignore errors.
-	if (!mp->coder.fmtctx->streams || !mp->coder.fmtctx->streams[0])
+	if (!mp->coder.fmtctx->streams || !mp->coder.fmtctx->streams[0] || !mp->coder.fmtctx->nb_streams)
 		avformat_find_stream_info(mp->coder.fmtctx, NULL);
 
-	mp->coder.avstream = mp->coder.fmtctx->streams[0];
+	mp->coder.avstream = NULL;
+
+	for (unsigned int i = 0; i < mp->coder.fmtctx->nb_streams; i++) {
+		AVStream *st = mp->coder.fmtctx->streams[i];
+
+		if (st->codecpar->codec_type != AVMEDIA_TYPE_AUDIO && mp->media->type_id == MT_AUDIO)
+			continue;
+		if (st->codecpar->codec_type != AVMEDIA_TYPE_VIDEO && mp->media->type_id == MT_VIDEO)
+			continue;
+
+		ilog(LOG_DEBUG, "Using stream #%u for " STR_FORMAT,
+					i, STR_FMT(&mp->media->type));
+		mp->coder.avstream = st;
+		break;
+
+	}
+
 	if (!mp->coder.avstream) {
-		ilog(LOG_ERR, "No AVStream present in format context");
+		ilog(LOG_ERR, "No usable " STR_FORMAT " media stream present in file",
+				STR_FMT(&mp->media->type));
 		return false;
 	}
 
 	if (__ensure_codec_handler(mp, dst_pt, codec_set))
 		return false;
 
-	__media_player_set_opts(mp, mp->opts);
+	__media_player_set_opts(mp, &mp->opts);
 
 	if (media_player_cache_entry_init(mp, dst_pt, codec_set))
 		return true;
@@ -1278,10 +1314,12 @@ static bool media_player_play_start(struct media_player *mp, const rtp_payload_t
 	// if start_pos is positive, try to seek to that position
 	if (mp->opts.start_pos > 0) {
 		ilog(LOG_DEBUG, "Seeking to position %lli", mp->opts.start_pos);
-		ret = av_seek_frame(mp->coder.fmtctx, 0, mp->opts.start_pos, AVSEEK_FLAG_ANY | AVSEEK_FLAG_BACKWARD);
+		ret = av_seek_frame(mp->coder.fmtctx, mp->coder.avstream->index,
+				mp->opts.start_pos, AVSEEK_FLAG_ANY | AVSEEK_FLAG_BACKWARD);
 	}
 	else // in case this is a repeated start
-		ret = av_seek_frame(mp->coder.fmtctx, 0, 0, AVSEEK_FLAG_ANY | AVSEEK_FLAG_BACKWARD);
+		ret = av_seek_frame(mp->coder.fmtctx, mp->coder.avstream->index,
+				0, AVSEEK_FLAG_ANY | AVSEEK_FLAG_BACKWARD);
 
 	if (ret < 0)
 		ilog(LOG_ERR, "Failed to seek to beginning of media file");
@@ -1406,7 +1444,7 @@ static void media_player_media_files_insert(const str *fn, struct media_player_m
 }
 
 static mp_cached_code media_player_set_media_file(struct media_player *mp,
-		media_player_opts_t opts,
+		media_player_opts_t *opts,
 		const rtp_payload_type *dst_pt,
 		struct media_player_media_file *fo)
 {
@@ -1416,8 +1454,8 @@ static mp_cached_code media_player_set_media_file(struct media_player *mp,
 	mp->media_file = fo;
 
 	// switch to blob playing
-	opts.file = STR_NULL;
-	opts.blob = fo->blob;
+	opts->file = STR_NULL;
+	opts->blob = fo->blob;
 	// db_id remains set if it was, so that the cache lookup can succeed
 	return __media_player_add_blob_id(mp, opts, dst_pt);
 }
@@ -1481,8 +1519,8 @@ static struct media_player_media_file *(*media_player_db_id_get)(unsigned long l
 	= media_player_db_id_get_only;
 
 
-static void __media_player_set_opts(struct media_player *mp, media_player_opts_t opts) {
-	mp->opts = opts;
+static void __media_player_set_opts(struct media_player *mp, const media_player_opts_t *opts) {
+	mp->opts = *opts;
 
 	if (mp->media && mp->opts.block_egress)
 		MEDIA_SET(mp->media, BLOCK_EGRESS);
@@ -1491,24 +1529,24 @@ static void __media_player_set_opts(struct media_player *mp, media_player_opts_t
 
 // call->master_lock held in W
 static mp_cached_code __media_player_add_file(struct media_player *mp,
-		media_player_opts_t opts,
+		media_player_opts_t *opts,
 		const rtp_payload_type *dst_pt)
 {
 	mp->cache_index.type = MP_FILE;
-	mp->cache_index.file = call_str_cpy(&opts.file);
+	mp->cache_index.file = call_str_cpy(&opts->file);
 
-	if (media_player_cache_get_entry(mp, dst_pt, opts.codec_set))
+	if (media_player_cache_get_entry(mp, dst_pt, opts->codec_set))
 		return MPC_CACHED;
 
 	// check if we have it in memory
-	struct media_player_media_file *fo = media_player_media_files_get(&opts.file);
+	struct media_player_media_file *fo = media_player_media_files_get(&opts->file);
 	if (fo) {
 		ilog(LOG_DEBUG, "Using cached media file for playback");
 		return media_player_set_media_file(mp, opts, dst_pt, fo);
 	}
 
 	char file_s[PATH_MAX];
-	snprintf(file_s, sizeof(file_s), STR_FORMAT, STR_FMT(&opts.file));
+	snprintf(file_s, sizeof(file_s), STR_FORMAT, STR_FMT(&opts->file));
 
 	int ret = avformat_open_input(&mp->coder.fmtctx, file_s, NULL, NULL);
 	if (ret < 0) {
@@ -1518,51 +1556,43 @@ static mp_cached_code __media_player_add_file(struct media_player *mp,
 
 	return MPC_OK;
 }
+#endif
 
-// call->master_lock held in W
-static bool media_player_play_file(struct media_player *mp, media_player_opts_t opts) {
+bool media_player_play(struct media_player *mp, media_player_opts_t *opts) {
+#ifdef WITH_TRANSCODING
 	const rtp_payload_type *dst_pt = media_player_play_init(mp);
 	if (!dst_pt)
 		return false;
 
-	mp_cached_code ret = __media_player_add_file(mp, opts, dst_pt);
+	mp_cached_code ret = MPC_ERR;
+
+	if (opts->file.len)
+		ret = __media_player_add_file(mp, opts, dst_pt);
+	else if (opts->blob.len) {
+		// make sure to reset db_id before using blob
+		opts->db_id = 0;
+		ret = __media_player_add_blob_id(mp, opts, dst_pt);
+	}
+	else if (opts->db_id > 0)
+		ret = __media_player_add_db(mp, opts, dst_pt);
+
 	if (ret == MPC_CACHED)
 		return true;
 	if (ret == MPC_ERR)
 		return false;
 
-	return media_player_play_start(mp, dst_pt, opts.codec_set);
-}
-#endif
-
-bool media_player_add(struct media_player *mp, media_player_opts_t opts) {
-#ifdef WITH_TRANSCODING
-	if (opts.file.len)
-		return media_player_add_file(mp, opts);
-	else if (opts.blob.len)
-		return media_player_add_blob(mp, opts);
-	else if (opts.db_id > 0)
-		return media_player_add_db(mp, opts);
-	else
-		return false;
+	return media_player_play_start(mp, dst_pt, opts->codec_set);
 #else
 	return false;
 #endif
 }
 
-#ifdef WITH_TRANSCODING
-// call->master_lock held in W
-static bool media_player_add_file(struct media_player *mp, media_player_opts_t opts) {
-	int ret = __media_player_add_file(mp, opts, NULL);
-	return ret == 0;
-}
-#endif
 
 /**
  * When to_ml is given, check MoH capabilities of it,
  * because then an offerer wants to use them instead of its own (from_ml).
  */
-bool call_ml_wants_moh(struct call_monologue *from_ml, struct call_monologue *to_ml,
+static bool call_ml_wants_moh(struct call_monologue *from_ml, struct call_monologue *to_ml,
 		enum ng_opmode opmode)
 {
 	struct call_monologue *ml = to_ml ? : from_ml;
@@ -1575,14 +1605,22 @@ bool call_ml_wants_moh(struct call_monologue *from_ml, struct call_monologue *to
 	return false;
 }
 
-bool call_ml_stops_moh(struct call_monologue *from_ml, struct call_monologue *to_ml,
+static bool call_ml_stops_moh(struct call_monologue *from_ml, struct call_monologue *to_ml,
 		enum ng_opmode opmode)
 {
 #ifdef WITH_TRANSCODING
-	if (opmode == OP_OFFER && !call_ml_sendonly_inactive(from_ml) && (to_ml->player && to_ml->player->opts.moh))
-	{
-		return true;
-	}
+	if (opmode != OP_OFFER)
+		return false;
+	if (call_ml_sendonly_inactive(from_ml))
+		return false;
+	if (!to_ml->audio)
+		return false;
+	if (!to_ml->audio->players[MP_DEFAULT])
+		return false;
+	if (!to_ml->audio->players[MP_DEFAULT]->opts.moh)
+		return false;
+
+	return true;
 #endif
 	return false;
 }
@@ -1596,56 +1634,56 @@ bool call_ml_stops_moh(struct call_monologue *from_ml, struct call_monologue *to
  *  Sets the sendrecv state for the first found subscription media with a sendonly state
  *  and audio type.
  */
-void call_ml_moh_handle_flags(struct call_monologue *from_ml, struct call_monologue *to_ml) {
+static void call_ml_moh_handle_flags(struct call_monologue *from_ml, struct call_monologue *to_ml) {
 #ifdef WITH_TRANSCODING
-
 	/* if from_ml not given, then it's a reflected MoH, use capabilities of to_ml */
 	struct call_monologue *moh_ml = from_ml ? : to_ml;
 
-	if (!to_ml->player ||
+	struct call_media *audio = to_ml->audio;
+	if (!audio)
+		return;
+
+	if (!audio->players[MP_DEFAULT] ||
 		!ML_ISSET2(moh_ml, MOH_ZEROCONN, MOH_SENDRECV))
 	{
 		return;
 	}
 
-	struct call_media * media = to_ml->player->media;
-	if (media) {
-		/* check zero-connection */
-		if (ML_ISSET(moh_ml, MOH_ZEROCONN)) {
-			struct packet_stream *ps;
-			__auto_type msl = media->streams.head;
-			while (msl)
-			{
-				ps = msl->data;
-				if (PS_ISSET(ps, RTP)) { /* find RTP stream, and don't touch RTCP */
-					ilog(LOG_DEBUG, "Forced packet stream of '"STR_FORMAT"' (media index: '%d')"
-							"to zero_addr due to MoH zero-connection.",
-							STR_FMT(&media->monologue->tag), media->index);
-					PS_SET(ps, ZERO_ADDR);
-					goto check_next; /* stop */
-				}
-				msl = msl->next;
+	/* check zero-connection */
+	if (ML_ISSET(moh_ml, MOH_ZEROCONN)) {
+		struct packet_stream *ps;
+		__auto_type msl = audio->streams.head;
+		while (msl)
+		{
+			ps = msl->data;
+			if (PS_ISSET(ps, RTP)) { /* find RTP stream, and don't touch RTCP */
+				ilog(LOG_DEBUG, "Forced packet stream of '"STR_FORMAT"' (media index: '%d')"
+						"to zero_addr due to MoH zero-connection.",
+						STR_FMT(&audio->monologue->tag), audio->index);
+				PS_SET(ps, ZERO_ADDR);
+				goto check_next; /* stop */
 			}
+			msl = msl->next;
 		}
+	}
 check_next:
-		/* check mode sendrecv */
-		if (ML_ISSET(moh_ml, MOH_SENDRECV)) {
-			bf_set(&media->media_flags, MEDIA_FLAG_SEND | MEDIA_FLAG_RECV);
-			bf_set(&media->media_flags, MEDIA_FLAG_FAKE_SENDRECV);
+	/* check mode sendrecv */
+	if (ML_ISSET(moh_ml, MOH_SENDRECV)) {
+		bf_set(&audio->media_flags, MEDIA_FLAG_SEND | MEDIA_FLAG_RECV);
+		bf_set(&audio->media_flags, MEDIA_FLAG_FAKE_SENDRECV);
 
-			if (media->media_subscriptions.head) {
-				__auto_type sub = media->media_subscriptions.head;
-				__auto_type sub_m = sub->media;
-				/* mark real state of originators media (no flag set - inactive, real_sendonly - sendonly) */
-				if (MEDIA_ISSET(sub_m, RECV))
-					bf_set(&media->media_flags, MEDIA_FLAG_REAL_SENDONLY);
-			}
+		if (audio->media_subscriptions.head) {
+			__auto_type sub = audio->media_subscriptions.head;
+			__auto_type sub_m = sub->media;
+			/* mark real state of originators media (no flag set - inactive, real_sendonly - sendonly) */
+			if (MEDIA_ISSET(sub_m, RECV))
+				bf_set(&audio->media_flags, MEDIA_FLAG_REAL_SENDONLY);
 		}
 	}
 #endif
 }
 
-const char * call_check_moh(struct call_monologue *from_ml, struct call_monologue *to_ml,
+const char *call_check_moh(struct call_monologue *from_ml, struct call_monologue *to_ml,
 	sdp_ng_flags *flags)
 {
 #ifdef WITH_TRANSCODING
@@ -1677,11 +1715,9 @@ const char * call_check_moh(struct call_monologue *from_ml, struct call_monologu
 			);
 
 		/* whom to play the moh audio */
-		errstr = call_play_media_for_ml(to_ml, opts, NULL);
-		if (errstr) {
-			to_ml->player->opts.moh = 0; /* initialization failed, mark accordingly */
+		errstr = call_play_media_for_ml(to_ml, MP_DEFAULT, &opts, NULL);
+		if (errstr)
 			return errstr;
-		}
 
 		/* handle MoH related flags */
 		call_ml_moh_handle_flags((reflected ? NULL : from_ml), to_ml);
@@ -1691,7 +1727,7 @@ const char * call_check_moh(struct call_monologue *from_ml, struct call_monologu
 	} else if (call_ml_stops_moh(from_ml, to_ml, flags->opmode))
 	{
 		/* whom to stop the moh audio */
-		call_stop_media_for_ml(to_ml);
+		call_stop_media_for_ml(to_ml, MP_DEFAULT);
 		ilog(LOG_DEBUG, "Music on hold stopped with coming SDP offer.");
 	}
 	return NULL;
@@ -1700,8 +1736,33 @@ const char * call_check_moh(struct call_monologue *from_ml, struct call_monologu
 #endif
 }
 
-const char * call_play_media_for_ml(struct call_monologue *ml,
-		media_player_opts_t opts, sdp_ng_flags *flags)
+
+static void set_monologue_media(struct call_monologue *ml, bool allow_inactive) {
+	ml->audio = NULL;
+	ml->video = NULL;
+
+	for (unsigned int i = 0; i < ml->medias->len; i++) {
+		__auto_type m = ml->medias->pdata[i];
+		if (!m)
+			continue;
+
+		if (m->streams.length == 0)
+			continue;
+
+		if (!ml->audio && m->type_id == MT_AUDIO)
+			if (allow_inactive || MEDIA_ISSET(m, SEND))
+				ml->audio = m;
+		if (!ml->video && m->type_id == MT_VIDEO)
+			if (allow_inactive || MEDIA_ISSET(m, SEND))
+				ml->video = m;
+
+		if (ml->audio && ml->video)
+			return;
+	}
+}
+
+const char *call_play_media_for_ml(struct call_monologue *ml, unsigned int mp_idx,
+		media_player_opts_t *opts, sdp_ng_flags *flags)
 {
 #ifdef WITH_TRANSCODING
 	/* if mixing is enabled, codec handlers of all sources must be updated */
@@ -1710,49 +1771,75 @@ const char * call_play_media_for_ml(struct call_monologue *ml,
 	/* this starts the audio player if needed */
 	update_init_monologue_subscribers(ml, OP_PLAY_MEDIA);
 
-	if (ml->player && ml->player->opts.moh) {
+	set_monologue_media(ml, opts->moh);
+
+	struct call_media *audio = ml->audio;
+	struct call_media *video = ml->video;
+	if (!audio && !video)
+		return "No suitable output for media playback";
+
+	if (audio && audio->players[mp_idx] && audio->players[mp_idx]->opts.moh) {
 		ilog(LOG_DEBUG, "There is already ongoing media playback for MoH. Ignore new one.");
 		/* pretend that everything is good */
 		return NULL;
 	}
-	else {
+
+	bool ok = false;
+
+	if (audio) {
 		/* media_player_new() now knows that audio player is in use
 		* TODO: player options can have changed if already exists */
-		media_player_new(&ml->player, ml, NULL, &opts);
+		media_player_new(&audio->players[mp_idx], audio, NULL, opts);
+
+		if (!media_player_play(audio->players[mp_idx], opts))
+			audio->players[mp_idx]->opts.moh = 0;
+		else
+			ok = true;
 	}
 
-	if (opts.file.len) {
-		if (!media_player_play_file(ml->player, opts))
-			return "Failed to start media playback from file";
+	if (video) {
+		media_player_new(&video->players[mp_idx], video, NULL, opts);
+
+		if (!media_player_play(video->players[mp_idx], opts))
+			video->players[mp_idx]->opts.moh = 0;
+		else
+			ok = true;
 	}
-	else if (opts.blob.len) {
-		if (!media_player_play_blob(ml->player, opts))
-			return "Failed to start media playback from blob";
-	}
-	else if (opts.db_id > 0) {
-		if (!media_player_play_db(ml->player, opts))
-			return "Failed to start media playback from database";
-	}
-	else
-		return "No media file specified";
+
+	if (!ok)
+		return "Failed to start any media playback";
+
 	return NULL;
 #else
 	return "Not implemented";
 #endif
 }
 
-long long call_stop_media_for_ml(struct call_monologue *ml)
+
+#ifdef WITH_TRANSCODING
+static long long call_stop_media(struct call_media *m, unsigned int mp_idx) {
+	if (!m)
+		return 0;
+	if (!m->players[mp_idx])
+		return 0;
+
+	long long ret = media_player_stop(m->players[mp_idx]);
+	/* restore to non-mixing if needed */
+	codec_update_media_source_handlers(m);
+	update_init_subscribers(m, NULL, NULL, OP_STOP_MEDIA);
+	/* mark MoH as already not used (it can be unset now) */
+	m->players[mp_idx]->opts.moh = 0;
+	return ret;
+}
+#endif
+
+
+long long call_stop_media_for_ml(struct call_monologue *ml, unsigned int mp_idx)
 {
 #ifdef WITH_TRANSCODING
-	if (!ml->player)
-		return 0;
-	long long ret = media_player_stop(ml->player);
-	/* restore to non-mixing if needed */
-	codec_update_all_source_handlers(ml);
-	update_init_monologue_subscribers(ml, OP_STOP_MEDIA);
-	/* mark MoH as already not used (it can be unset now) */
-	ml->player->opts.moh = 0;
-	return ret;
+	long long ret = call_stop_media(ml->audio, mp_idx);
+	long long ret2 = call_stop_media(ml->video, mp_idx);
+	return ret ?: ret2;
 #else
 	return 0;
 #endif
@@ -1811,28 +1898,28 @@ static int64_t __mp_avio_seek(void *opaque, int64_t offset, int whence) {
 
 // call->master_lock held in W
 static mp_cached_code __media_player_add_blob_id(struct media_player *mp,
-		media_player_opts_t opts,
+		const media_player_opts_t *opts,
 		const rtp_payload_type *dst_pt)
 {
 	const char *err;
 	int av_ret = 0;
 
-	if (opts.db_id > 0) {
+	if (opts->db_id > 0) {
 		mp->cache_index.type = MP_DB;
-		mp->cache_index.db_id = opts.db_id;
+		mp->cache_index.db_id = opts->db_id;
 
-		if (media_player_cache_get_entry(mp, dst_pt, opts.codec_set))
+		if (media_player_cache_get_entry(mp, dst_pt, opts->codec_set))
 			return MPC_CACHED;
 	}
 	else {
 		mp->cache_index.type = MP_BLOB;
-		mp->cache_index.file = call_str_cpy(&opts.blob);
+		mp->cache_index.file = call_str_cpy(&opts->blob);
 
-		if (media_player_cache_get_entry(mp, dst_pt, opts.codec_set))
+		if (media_player_cache_get_entry(mp, dst_pt, opts->codec_set))
 			return MPC_CACHED;
 	}
 
-	mp->coder.blob = call_str_cpy(&opts.blob);
+	mp->coder.blob = call_str_cpy(&opts->blob);
 	mp->coder.read_pos = mp->coder.blob;
 
 	err = "could not allocate AVFormatContext";
@@ -1867,32 +1954,6 @@ err:
 		ilog(LOG_ERR, "Error returned from libav: %s", av_error(av_ret));
 	media_player_coder_shutdown(&mp->coder);
 	return MPC_ERR;
-}
-
-
-// call->master_lock held in W
-static bool media_player_play_blob(struct media_player *mp, media_player_opts_t opts) {
-	const rtp_payload_type *dst_pt = media_player_play_init(mp);
-	if (!dst_pt)
-		return false;
-
-	/* make sure to reset db_id before using blob */
-	opts.db_id = 0;
-	mp_cached_code ret = __media_player_add_blob_id(mp, opts, dst_pt);
-	if (ret == MPC_CACHED)
-		return true;
-	if (ret == MPC_ERR)
-		return false;
-
-	return media_player_play_start(mp, dst_pt, opts.codec_set);
-}
-
-// call->master_lock held in W
-static bool media_player_add_blob(struct media_player *mp, media_player_opts_t opts) {
-	/* make sure to reset db_id before using blob */
-	opts.db_id = 0;
-	int ret = __media_player_add_blob_id(mp, opts, NULL);
-	return ret != MPC_ERR;
 }
 
 
@@ -2009,13 +2070,13 @@ err:
 
 // call->master_lock held in W
 static mp_cached_code __media_player_add_db(struct media_player *mp,
-		media_player_opts_t opts,
+		media_player_opts_t *opts,
 		const rtp_payload_type *dst_pt)
 {
 	const char *err;
 
 	// check if we have it in memory
-	__auto_type fo = media_player_db_id_get(opts.db_id);
+	__auto_type fo = media_player_db_id_get(opts->db_id);
 	if (fo) {
 		ilog(LOG_DEBUG, "Using cached DB media for playback");
 		return media_player_set_media_file(mp, opts, dst_pt, fo);
@@ -2023,7 +2084,7 @@ static mp_cached_code __media_player_add_db(struct media_player *mp,
 
 	// or maybe we have a cache file for it
 	if (rtpe_config.db_media_cache) {
-		g_autoptr(char) fn = media_player_make_cache_entry_name(opts.db_id);
+		g_autoptr(char) fn = media_player_make_cache_entry_name(opts->db_id);
 		gchar *buf = NULL;
 		gsize len = -1;
 		gboolean ret = g_file_get_contents(fn, &buf, &len, NULL);
@@ -2043,34 +2104,12 @@ static mp_cached_code __media_player_add_db(struct media_player *mp,
 			g_free(buf);
 	}
 
-	err = media_player_get_db_id(&opts.blob, opts.db_id, call_str_cpy_len, media_player_add_cache_file);
+	err = media_player_get_db_id(&opts->blob, opts->db_id, call_str_cpy_len, media_player_add_cache_file);
 	if (err)
 		return MPC_ERR;
 
 	return __media_player_add_blob_id(mp, opts, dst_pt);
 }
-
-// call->master_lock held in W
-static bool media_player_play_db(struct media_player *mp, media_player_opts_t opts) {
-	const rtp_payload_type *dst_pt = media_player_play_init(mp);
-	if (!dst_pt)
-		return false;
-
-	mp_cached_code ret = __media_player_add_db(mp, opts, dst_pt);
-	if (ret == MPC_CACHED)
-		return true;
-	if (ret == MPC_ERR)
-		return false;
-
-	return media_player_play_start(mp, dst_pt, opts.codec_set);
-}
-
-// call->master_lock held in W
-static bool media_player_add_db(struct media_player *mp, media_player_opts_t opts) {
-	int ret = __media_player_add_db(mp, opts, NULL);
-	return ret != MPC_ERR;
-}
-
 
 static void media_player_run(void *ptr) {
 	struct media_player *mp = ptr;
@@ -2108,12 +2147,12 @@ static void media_player_run(void *ptr) {
 }
 
 
-bool media_player_is_active(struct call_monologue *ml) {
-	if (!ml)
+bool media_player_is_active(struct call_media *m) {
+	if (!m)
 		return false;
-	if (!ml->player)
+	if (!m->players[MP_DEFAULT])
 		return false;
-	if (!ml->player->next_run)
+	if (!m->players[MP_DEFAULT]->next_run)
 		return false;
 	return true;
 }

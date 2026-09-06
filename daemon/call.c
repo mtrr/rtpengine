@@ -68,8 +68,6 @@ unsigned int call_socket_cpu_affinity = 0;
 static int64_t add_ongoing_calls_dur_in_interval(int64_t interval_start, int64_t interval_duration);
 static void __call_free(call_t *p);
 static void __call_cleanup(call_t *c);
-static void __monologue_stop(struct call_monologue *ml);
-static void media_stop(struct call_media *m);
 __attribute__((nonnull(1, 2, 4)))
 static struct media_subscription *__subscribe_medias_both_ways(struct call_media * a, struct call_media * b,
 		bool is_offer, medias_q *);
@@ -2738,8 +2736,7 @@ static void __update_init_subscribers(struct call_media *media, struct stream_pa
 		mqtt_timer_start(&media->mqtt_timer, media->call, media);
 }
 
-__attribute__((nonnull(1)))
-static void update_init_subscribers(struct call_media *media, struct stream_params *sp,
+void update_init_subscribers(struct call_media *media, struct stream_params *sp,
 		sdp_ng_flags *flags, enum ng_opmode opmode)
 {
 	__update_init_subscribers(media, sp, flags, opmode, ++media->call->update_iter);
@@ -2893,10 +2890,11 @@ static void __call_monologue_init_from_flags(struct call_monologue *ml, struct c
 				.blob = flags->blob,
 				.db_id = flags->db_id,
 			);
-		media_player_new(&ml->rec_player, ml, NULL, &opts);
 
-		if (!media_player_add(ml->rec_player, opts))
-			ilog(LOG_WARN, "Failed to add media player for recording announcement");
+		const char *err = call_play_media_for_ml(ml, MP_REC, &opts, NULL);
+
+		if (err)
+			ilog(LOG_WARN, "Failed to add media player for recording announcement (%s)", err);
 	}
 #endif
 }
@@ -3160,6 +3158,9 @@ static void media_make_audio_player(struct call_media *media, rtp_payload_type *
 		sdp_ng_flags *flags)
 {
 	if (!MEDIA_ARESET2(media, AUDIO_PLAYER, SEND))
+		return;
+
+	if (media->type_id != MT_AUDIO)
 		return;
 
 	audio_player_setup(media, pref_dest_codec, rtpe_config.audio_buffer_length,
@@ -5205,8 +5206,10 @@ static void __call_cleanup(call_t *c) {
 	for (__auto_type l = c->medias.head; l; l = l->next) {
 		struct call_media *md = l->data;
 		ice_shutdown(&md->ice_agent);
-		media_stop(md);
+		call_media_stop(md);
 		t38_gateway_put(&md->t38_gateway);
+		media_player_put(&md->players[MP_DEFAULT]);
+		media_player_put(&md->players[MP_REC]);
 		audio_player_free(md);
 		mutex_destroy(&md->dtmf_lock);
 		sdp_sp_clear(&md->sp);
@@ -5214,9 +5217,6 @@ static void __call_cleanup(call_t *c) {
 
 	for (__auto_type l = c->monologues.head; l; l = l->next) {
 		struct call_monologue *ml = l->data;
-		__monologue_stop(ml);
-		media_player_put(&ml->player);
-		media_player_put(&ml->rec_player);
 		if (ml->tone_freqs)
 			g_array_free(ml->tone_freqs, true);
 		obj_release(ml->janus_session);
@@ -5521,6 +5521,7 @@ static void __call_free(call_t *c) {
 
 	//ilog(LOG_DEBUG, "freeing main call struct");
 
+	call_checkpoint_free_all(c);
 	obj_release(c->dtls_cert);
 	mqtt_timer_stop(&c->mqtt_timer);
 
@@ -5770,6 +5771,9 @@ static bool call_merge(call_t *call, call_t *call2) {
 
 	// move buffers
 	bencode_buffer_merge(&call->buffer, &call2->buffer);
+
+	// the ids below are about to be renumbered, and a snapshot is keyed on them
+	call_checkpoint_free_all(call2);
 
 	// move all contained objects: we have to renumber all unique IDs, and redirect any
 	// `call` pointers
@@ -6441,32 +6445,28 @@ int call_get_mono_dialogue(struct call_monologue *monologues[2],
 	return call_get_dialogue(monologues, call, callid, fromtag, totag, viabranch, flags, ep);
 }
 
-static void media_stop(struct call_media *m) {
+void call_media_stop(struct call_media *m) {
 	if (!m)
 		return;
 	t38_gateway_stop(m->t38_gateway);
+	media_player_stop(m->players[MP_DEFAULT]);
+	media_player_stop(m->players[MP_REC]);
 	audio_player_stop(m);
 	codec_handlers_stop(&m->codec_handlers_store, NULL, false);
 	rtcp_timer_stop(&m->rtcp_timer);
 	mqtt_timer_stop(&m->mqtt_timer);
 }
-/**
- * Stops media player of given monologue.
- */
-static void __monologue_stop(struct call_monologue *ml) {
-	media_player_stop(ml->player);
-	media_player_stop(ml->rec_player);
-}
+
+
 /**
  * Stops media player and all medias of given monologue.
  * If asked, stops all media subscribers as well.
  */
 static void monologue_stop(struct call_monologue *ml, bool stop_media_subscribers) {
 	/* monologue itself */
-	__monologue_stop(ml);
 	for (unsigned int i = 0; i < ml->medias->len; i++)
 	{
-		media_stop(ml->medias->pdata[i]);
+		call_media_stop(ml->medias->pdata[i]);
 	}
 	/* monologue's subscribers */
 	if (stop_media_subscribers) {
@@ -6475,10 +6475,8 @@ static void monologue_stop(struct call_monologue *ml, bool stop_media_subscriber
 			struct call_media *media = ml->medias->pdata[i];
 			if (!media)
 				continue;
-			IQUEUE_FOREACH(&media->media_subscribers, ms) {
-				media_stop(ms->media);
-				__monologue_stop(ms->monologue);
-			}
+			IQUEUE_FOREACH(&media->media_subscribers, ms)
+				call_media_stop(ms->media);
 		}
 	}
 }
@@ -6773,7 +6771,7 @@ static bool monologue_call_create_media(struct call_monologue *ml, sdp_ng_flags 
 	codec_store_create(&m->codecs, codecs);
 	codec_store_strip(&m->codecs, &flags->codec_strip, flags->codec_except);
 
-	if (m->type_id == MT_AUDIO)
+	if (m->type_id == MT_AUDIO || m->type_id == MT_VIDEO)
 		codec_store_synthesise_basic(&m->codecs, "create media");
 
 	__generate_crypto(flags, m, NULL);
@@ -6890,5 +6888,68 @@ void call_q_unlock_release(call_q *calls) {
 		if (!call)
 			continue;
 		call_unlock_release(call);
+	}
+}
+
+
+static void checkpoint_clear_snapshot(struct call_checkpoint *cp) {
+	redis_snapshot_free(&cp->snapshot);
+	cp->pending = false;
+}
+
+static void checkpoint_offer_one(call_t *call, struct call_monologue *ml, bool enable) {
+	if (!ml)
+		return;
+	if (!ml->checkpoint) {
+		if (!enable)
+			return;
+		ml->checkpoint = g_new0(__typeof(*ml->checkpoint), 1);
+	}
+	// consecutive offers belong to the same uncommitted exchange: keep the
+	// committed snapshot, or a later rollback restores a rejected offer
+	if (ml->checkpoint->pending)
+		return;
+	checkpoint_clear_snapshot(ml->checkpoint);
+	ml->checkpoint->snapshot = redis_snapshot_encode(call, ml);
+	ml->checkpoint->pending = true;
+}
+
+void call_checkpoint_offer(call_t *call, struct call_monologue *offerer,
+		struct call_monologue *answerer, bool enable)
+{
+	// a dialogue is tracked if either side is, so both are checkpointed together
+	bool tracked = enable
+			|| (offerer && offerer->checkpoint)
+			|| (answerer && answerer->checkpoint);
+	checkpoint_offer_one(call, offerer, tracked);
+	checkpoint_offer_one(call, answerer, tracked);
+}
+
+static void checkpoint_commit_one(struct call_monologue *ml) {
+	if (ml && ml->checkpoint && ml->checkpoint->pending)
+		checkpoint_clear_snapshot(ml->checkpoint);
+}
+
+void call_checkpoint_answer(call_t *call, struct call_monologue *a, struct call_monologue *b) {
+	checkpoint_commit_one(a);
+	checkpoint_commit_one(b);
+}
+
+int call_checkpoint_rollback(call_t *call, struct call_monologue *a, struct call_monologue *b) {
+	if (!redis_snapshot_apply(call, a, b))
+		return 0;
+
+	call->last_signal_us = rtpe_now;
+	return 1;
+}
+
+void call_checkpoint_free_all(call_t *call) {
+	for (__auto_type l = call->monologues.head; l; l = l->next) {
+		struct call_monologue *ml = l->data;
+		if (!ml->checkpoint)
+			continue;
+		redis_snapshot_free(&ml->checkpoint->snapshot);
+		g_free(ml->checkpoint);
+		ml->checkpoint = NULL;
 	}
 }

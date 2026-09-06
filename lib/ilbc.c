@@ -52,9 +52,10 @@ static int ilbc_mode(int ptime, const union codec_format_options *fmtp, const ch
 	return mode;
 }
 
-static void ilbc_set_enc_options(encoder_t *enc, const str *codec_opts) {
+static bool ilbc_set_enc_options(encoder_t *enc, const str *codec_opts) {
 	int mode = ilbc_mode(enc->ptime, &enc->format_options, "encoder");
 	codeclib_set_av_opt_int(enc, "mode", mode);
+	return true;
 }
 
 static void ilbc_set_dec_options(decoder_t *dec, const str *codec_opts) {
@@ -67,7 +68,7 @@ static void ilbc_set_dec_options(decoder_t *dec, const str *codec_opts) {
 		ilog(LOG_WARN, "Unsupported iLBC mode %i", mode);
 }
 
-static int ilbc_decoder_input(decoder_t *dec, const str *data, frame_q *out) {
+static int ilbc_decoder_input(decoder_t *dec, const str *data, frame_q *out, bool mark) {
 	int mode = 0, block_align = 0;
 	static const union codec_format_options mode_20 = { .ilbc = { 20 } };
 	static const union codec_format_options mode_30 = { .ilbc = { 30 } };
@@ -97,7 +98,7 @@ static int ilbc_decoder_input(decoder_t *dec, const str *data, frame_q *out) {
 		avc_decoder_init(dec, NULL);
 	}
 
-	return avc_decoder_input(dec, data, out);
+	return avc_decoder_input(dec, data, out, mark);
 }
 
 
@@ -121,7 +122,7 @@ static const codec_def_t ilbc = {
 	.default_fmtp = "mode=30",
 	.format_parse = ilbc_format_parse,
 	//.default_bitrate = 15200,
-	.packetizer = packetizer_passthrough,
+	.packetizer = &packetizer_passthrough,
 	.media_type = MT_AUDIO,
 	.codec_type = &codec_type_ilbc,
 	.set_enc_options = ilbc_set_enc_options,

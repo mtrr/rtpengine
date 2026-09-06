@@ -80,7 +80,7 @@ static const char *libopus_decoder_init(decoder_t *dec, const str *extra_opts) {
 static void libopus_decoder_close(decoder_t *dec) {
 	opus_decoder_destroy(dec->opus);
 }
-static int libopus_decoder_input(decoder_t *dec, const str *data, frame_q *out) {
+static int libopus_decoder_input(decoder_t *dec, const str *data, frame_q *out, bool mark) {
 	// get frame with buffer large enough for the max
 	AVFrame *frame = av_frame_alloc();
 	frame->nb_samples = 960;
@@ -178,7 +178,7 @@ static const char *libopus_encoder_init(encoder_t *enc, const str *extra_opts) {
 	}
 
 	struct libopus_encoder_options opts = { .vbr = 1, .complexity = 10, .application = OPUS_APPLICATION_VOIP };
-	codeclib_key_value_parse(extra_opts, true, libopus_set_enc_opts, &opts);
+	codeclib_key_value_parse(extra_opts, libopus_set_enc_opts, &opts);
 
 	int err;
 	enc->opus = opus_encoder_create(enc->requested_format.clockrate, enc->requested_format.channels,
@@ -359,7 +359,7 @@ static void opus_parse_format_cb(str *key, str *token, void *data) {
 	}
 }
 static bool opus_format_parse(struct rtp_codec_format *f, const str *fmtp) {
-	codeclib_key_value_parse(fmtp, true, opus_parse_format_cb, &f->parsed);
+	codeclib_key_value_parse(fmtp, opus_parse_format_cb, &f->parsed);
 	return true;
 }
 static GString *opus_format_print(const struct rtp_payload_type *p) {
@@ -446,7 +446,7 @@ static const codec_def_t opus = {
 	.default_channels = 2,
 	.default_bitrate = 32000,
 	.default_ptime = 20,
-	.packetizer = packetizer_passthrough,
+	.packetizer = &packetizer_passthrough,
 	.media_type = MT_AUDIO,
 	.codec_type = &codec_type_libopus,
 	.init = opus_init,

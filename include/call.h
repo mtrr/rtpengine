@@ -66,7 +66,7 @@ enum message_type {
 		 || (opmode == OP_UNSUBSCRIBE || opmode == OP_START_RECORDING)                   \
 		 || (opmode == OP_STOP_RECORDING || opmode == OP_PAUSE_RECORDING)                \
 		 || (opmode == OP_INJECT_START || opmode == OP_INJECT_STOP)                      \
-		 || (opmode == OP_OTHER))
+		 || (opmode == OP_ROLLBACK || opmode == OP_OTHER))
 
 #define IS_OP_DIRECTIONAL(opmode)                                                                \
 		 ((opmode == OP_BLOCK_DTMF || opmode == OP_BLOCK_MEDIA)                          \
@@ -494,6 +494,13 @@ struct media_subscription {
 
 typedef IQUEUE(struct media_subscription, link) subscription_q;
 
+enum {
+	MP_DEFAULT = 0,
+	MP_REC,
+
+	MP_COUNT
+};
+
 
 
 /**
@@ -558,6 +565,7 @@ struct call_media {
 	struct t38_gateway	*t38_gateway;
 	struct audio_player	*audio_player;
 	struct codec_handler	*t38_handler;
+	struct media_player	*players[MP_COUNT];
 
 	unsigned int		buffer_delay;
 
@@ -625,10 +633,12 @@ struct call_monologue {
 	GHashTable		*subscribers_ht;	/* for quick lookup */
 	medias_arr		*medias;
 	media_id_ht		media_ids;
-	struct media_player	*player;
-	struct media_player	*rec_player;
 	struct session_bandwidth sdp_session_bandwidth;
 	GString			*last_out_sdp;
+
+	// for media players
+	struct call_media	*audio;
+	struct call_media	*video;
 
 	sdp_origin		sdp_orig_in;	/* actual origin belonging to this monologue */
 	sdp_origin		sdp_orig_out;	/* previously used origin by other other side */
@@ -669,6 +679,8 @@ struct call_monologue {
 	str moh_file;
 
 	atomic64		ml_flags;
+
+	struct call_checkpoint	*checkpoint;
 };
 
 TYPED_GHASHTABLE(str_ml_ht, str, struct call_monologue, str_hash, str_equal, NULL, NULL)
@@ -960,8 +972,24 @@ void call_media_state_machine(struct call_media *m);
 void call_media_unkernelize(struct call_media *media, const char *reason);
 void __monologue_unconfirm(struct call_monologue *monologue, const char *);
 void __media_unconfirm(struct call_media *media, const char *);
+
 __attribute__((nonnull(1)))
+/* one monologue's state from before an offer, held as a call record snapshot */
+struct call_checkpoint {
+	bool pending;
+	str snapshot;
+};
+
+void call_checkpoint_offer(call_t *, struct call_monologue *, struct call_monologue *, bool);
+void call_checkpoint_answer(call_t *, struct call_monologue *, struct call_monologue *);
+int call_checkpoint_rollback(call_t *, struct call_monologue *, struct call_monologue *);
+void call_checkpoint_free_all(call_t *);
+
 void update_init_monologue_subscribers(struct call_monologue *ml, enum ng_opmode opmode);
+
+__attribute__((nonnull(1)))
+void update_init_subscribers(struct call_media *media, struct stream_params *sp,
+		sdp_ng_flags *flags, enum ng_opmode opmode);
 
 int call_stream_address(GString *, struct packet_stream *ps, enum stream_address_format format,
 		const struct local_intf *ifa, bool keep_unspec);
@@ -971,6 +999,7 @@ enum thread_looper_action call_timer(void);
 
 void __rtp_stats_update(rtp_stats_ht dst, struct codec_store *);
 bool __init_stream(struct packet_stream *ps);
+void call_media_stop(struct call_media *);
 
 const rtp_payload_type *__rtp_stats_codec(struct call_media *m);
 

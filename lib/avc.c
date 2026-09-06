@@ -3,6 +3,7 @@
 #include <libavformat/avformat.h>
 #include <libavfilter/avfilter.h>
 #include <libavutil/opt.h>
+#include <libavutil/pixdesc.h>
 #include "loglib.h"
 #include "fix_frame_channel_layout.compat"
 
@@ -24,6 +25,16 @@ const codec_type_t codec_type_avcodec = {
 	.encoder_close = avc_encoder_close,
 };
 
+const codec_type_t codec_type_video_avcodec = {
+	.def_init = avc_def_init,
+	.decoder_init = avc_video_decoder_init,
+	.decoder_input = avc_decoder_input,
+	.decoder_close = avc_decoder_close,
+	.encoder_init = avc_encoder_init,
+	.encoder_input = avc_encoder_input,
+	.encoder_close = avc_encoder_close,
+};
+
 
 const char *avc_decoder_init(decoder_t *dec, const str *extra_opts) {
 	const AVCodec *codec = dec->def->decoder;
@@ -35,12 +46,18 @@ const char *avc_decoder_init(decoder_t *dec, const str *extra_opts) {
 	dec->avc.avcctx = avcodec_alloc_context3(codec);
 	if (!dec->avc.avcctx)
 		return "failed to alloc codec context";
-	SET_CHANNELS(dec->avc.avcctx, dec->in_format.channels);
-	DEF_CH_LAYOUT(&dec->avc.avcctx->CH_LAYOUT, dec->in_format.channels);
-	dec->avc.avcctx->sample_rate = dec->in_format.clockrate;
 
 	if (dec->def->set_dec_options)
 		dec->def->set_dec_options(dec, extra_opts);
+
+	SET_CHANNELS(dec->avc.avcctx, dec->in_format.channels);
+	DEF_CH_LAYOUT(&dec->avc.avcctx->CH_LAYOUT, dec->in_format.channels);
+	dec->avc.avcctx->sample_rate = dec->in_format.clockrate;
+	dec->avc.avcctx->time_base = (AVRational){1, dec->in_format.time_base ?: dec->in_format.clockrate};
+
+	dec->avc.avcctx->width = dec->in_format.width;
+	dec->avc.avcctx->height = dec->in_format.height;
+	//dec->avc.avcctx->pix_fmt = dec->in_format.pix_fmt;
 
 	int i = avcodec_open2(dec->avc.avcctx, codec, NULL);
 	if (i) {
@@ -50,25 +67,42 @@ const char *avc_decoder_init(decoder_t *dec, const str *extra_opts) {
 
 #if LIBAVCODEC_VERSION_INT >= AV_VERSION_INT(61, 19, 0)
 	avcodec_get_supported_config(dec->avc.avcctx, codec, AV_CODEC_CONFIG_SAMPLE_FORMAT, 0, (const void **) &dec->avc.sample_fmts, NULL);
+	avcodec_get_supported_config(dec->avc.avcctx, codec, AV_CODEC_CONFIG_PIX_FORMAT, 0, (const void **) &dec->avc.pixel_fmts, NULL);
 #else
 	dec->avc.sample_fmts = codec->sample_fmts;
+	dec->avc.pixel_fmts = dec->avc.codec->pix_fmts;
 #endif
 
 	for (const enum AVSampleFormat *sfmt = dec->avc.sample_fmts; sfmt && *sfmt != -1; sfmt++)
 		ilogs(internals, LOG_DEBUG, "supported sample format for input codec %s: %s",
 				codec->name, av_get_sample_fmt_name(*sfmt));
 
+	for (const enum AVPixelFormat *pfmt = dec->avc.pixel_fmts; pfmt && *pfmt != -1; pfmt++)
+		ilogs(internals, LOG_DEBUG, "supported pixel format for input codec %s: %s",
+				codec->name, av_get_pix_fmt_name(*pfmt));
+
 	return NULL;
+}
+
+
+const char *avc_video_decoder_init(decoder_t *dec, const str *extra_opts) {
+	dec->packet_buffer = g_string_sized_new(8192);
+
+	return avc_decoder_init(dec, extra_opts);
 }
 
 
 void avc_decoder_close(decoder_t *dec) {
 	avcodec_free_context(&dec->avc.avcctx);
 	av_packet_free(&dec->avc.avpkt);
+	if (dec->packet_buffer) {
+		g_string_free(dec->packet_buffer, true);
+		dec->packet_buffer = NULL;
+	}
 }
 
 
-int avc_decoder_input(decoder_t *dec, const str *data, frame_q *out) {
+int avc_decoder_input(decoder_t *dec, const str *data, frame_q *out, bool mark) {
 	if (!dec->avc.avpkt)
 		return -1; // decoder shut down
 
@@ -124,8 +158,10 @@ int avc_decoder_input(decoder_t *dec, const str *data, frame_q *out) {
 		}
 
 		if (got_frame) {
-			ilogs(internals, LOG_DEBUG, "raw frame from decoder pts %llu samples %u",
-					(unsigned long long) frame->pts, frame->nb_samples);
+			ilogs(internals, LOG_DEBUG, "raw frame from decoder pts %llu samples %u WxH %dx%d fmt %d",
+					(unsigned long long) frame->pts, frame->nb_samples,
+					frame->width, frame->height,
+					frame->format);
 
 			if (G_UNLIKELY(frame->pts == AV_NOPTS_VALUE))
 				frame->pts = dec->avc.avpkt->pts;
@@ -186,31 +222,53 @@ const char *avc_encoder_init(encoder_t *enc, const str *extra_opts) {
 
 #if LIBAVCODEC_VERSION_INT >= AV_VERSION_INT(61, 19, 0)
 	avcodec_get_supported_config(enc->avc.avcctx, enc->avc.codec, AV_CODEC_CONFIG_SAMPLE_FORMAT, 0, (const void **) &enc->avc.sample_fmts, NULL);
+	avcodec_get_supported_config(enc->avc.avcctx, enc->avc.codec, AV_CODEC_CONFIG_PIX_FORMAT, 0, (const void **) &enc->avc.pixel_fmts, NULL);
 #else
 	enc->avc.sample_fmts = enc->avc.codec->sample_fmts;
+	enc->avc.pixel_fmts = enc->avc.codec->pix_fmts;
 #endif
 
 	enc->actual_format.format = -1;
+	enc->actual_format.pix_fmt = -1;
+
 	for (const enum AVSampleFormat *sfmt = enc->avc.sample_fmts; sfmt && *sfmt != -1; sfmt++) {
 		ilogs(internals, LOG_DEBUG, "supported sample format for output codec %s: %s",
 				enc->avc.codec->name, av_get_sample_fmt_name(*sfmt));
 		if (*sfmt == enc->requested_format.format)
 			enc->actual_format.format = *sfmt;
 	}
+	for (const enum AVPixelFormat *pfmt = enc->avc.pixel_fmts; pfmt && *pfmt != -1; pfmt++) {
+		ilogs(internals, LOG_DEBUG, "supported pixel format for output codec %s: %s",
+				enc->avc.codec->name, av_get_pix_fmt_name(*pfmt));
+		if (*pfmt == enc->requested_format.pix_fmt)
+			enc->actual_format.pix_fmt = *pfmt;
+	}
+
 	if (enc->actual_format.format == -1 && enc->avc.sample_fmts)
 		enc->actual_format.format = enc->avc.sample_fmts[0];
-	ilogs(internals, LOG_DEBUG, "using output sample format %s for codec %s",
-			av_get_sample_fmt_name(enc->actual_format.format), enc->avc.codec->name);
+	if (enc->actual_format.pix_fmt == -1 && enc->avc.pixel_fmts)
+		enc->actual_format.pix_fmt = enc->avc.pixel_fmts[0];
+
+	ilogs(internals, LOG_DEBUG, "using output formats %s/%s for codec %s",
+			av_get_sample_fmt_name(enc->actual_format.format),
+			av_get_pix_fmt_name(enc->actual_format.pix_fmt),
+			enc->avc.codec->name);
+
+	if (enc->def->set_enc_options)
+		if (!enc->def->set_enc_options(enc, extra_opts))
+			return "failed to set encoder options";
 
 	SET_CHANNELS(enc->avc.avcctx, enc->actual_format.channels);
 	DEF_CH_LAYOUT(&enc->avc.avcctx->CH_LAYOUT, enc->actual_format.channels);
 	enc->avc.avcctx->sample_rate = enc->actual_format.clockrate;
 	enc->avc.avcctx->sample_fmt = enc->actual_format.format;
-	enc->avc.avcctx->time_base = (AVRational){1,enc->actual_format.clockrate};
-	enc->avc.avcctx->bit_rate = enc->bitrate;
 
-	if (enc->def->set_enc_options)
-		enc->def->set_enc_options(enc, extra_opts);
+	enc->avc.avcctx->height = enc->actual_format.height;
+	enc->avc.avcctx->width = enc->actual_format.width;
+	enc->avc.avcctx->pix_fmt = enc->actual_format.pix_fmt;
+
+	enc->avc.avcctx->time_base = (AVRational){1, enc->actual_format.time_base ?: enc->actual_format.clockrate};
+	enc->avc.avcctx->bit_rate = enc->bitrate;
 
 	int i = avcodec_open2(enc->avc.avcctx, enc->avc.codec, NULL);
 	if (i) {
@@ -316,7 +374,41 @@ int codeclib_set_av_opt_int(encoder_t *enc, const char *opt, int64_t val) {
 }
 
 
-codec_def_t *codec_def_make_generic_av(enum AVCodecID id) {
+int codeclib_set_av_opt_intstr(encoder_t *enc, const str *opt, const str *val) {
+	g_autoptr(char) s = g_strdup_printf(STR_FORMAT, STR_FMT(opt));
+	int i = val ? str_to_i(val, -1) : -1;
+	if (i == -1) {
+		ilog(LOG_WARN, "Failed to parse '" STR_FORMAT "' as integer value for ffmpeg option '%s'",
+				STR_FMT0(val), s);
+		return -1;
+	}
+	return codeclib_set_av_opt_int(enc, s, i);
+}
+
+
+void codeclib_avc_video_enc_options(str *key, str *value, void *encp) {
+	encoder_t *enc = encp;
+
+	if (str_eq(key, "h"))
+		enc->actual_format.height = str_to_i(value, enc->actual_format.height);
+	else if (str_eq(key, "w"))
+		enc->actual_format.width = str_to_i(value, enc->actual_format.width);
+	else
+		codeclib_set_av_opt_intstr(enc, key, value);
+}
+
+
+int avc_video_encoder_input(encoder_t *enc, AVFrame **frame) {
+	int ret = avc_encoder_input(enc, frame);
+	if (ret < 0)
+		return ret;
+	if (enc->avpkt)
+		enc->next_pts = enc->avpkt->pts;
+	return ret;
+}
+
+
+codec_def_t *codec_def_make_generic_av(enum AVCodecID id, enum media_type type) {
 	{
 		RWLOCK_R(&generic_ffmpeg_codecs_lock);
 
@@ -337,17 +429,34 @@ codec_def_t *codec_def_make_generic_av(enum AVCodecID id) {
 			return NULL;
 
 		ret = g_new(__typeof(*ret), 1);
-		*ret = (__typeof(*ret)) {
-			.rtpname = "generic ffmpeg codec",
-			.rtpname_str = STR_CONST("generic ffmpeg codec"),
-			.avcodec_id = id,
-			.default_clockrate_fact = {1,1},
-			.media_type = MT_AUDIO,
-			.codec_type = &codec_type_avcodec,
-			.decoder = codec,
-			.support_decoding = 1,
-			.support_encoding = 1, // just pretend
-		};
+
+		if (type == MT_AUDIO) {
+			*ret = (__typeof(*ret)) {
+				.rtpname = "generic ffmpeg audio codec",
+				.rtpname_str = STR_CONST("generic ffmpeg audio codec"),
+				.avcodec_id = id,
+				.default_clockrate_fact = {1,1},
+				.media_type = type,
+				.codec_type = &codec_type_avcodec,
+				.decoder = codec,
+				.support_decoding = 1,
+				.support_encoding = 1, // just pretend
+			};
+		}
+		else {
+			// video
+			*ret = (__typeof(*ret)) {
+				.rtpname = "generic ffmpeg video codec",
+				.rtpname_str = STR_CONST("generic ffmpeg video codec"),
+				.avcodec_id = id,
+				.default_clockrate_fact = {1,1},
+				.media_type = type,
+				.codec_type = &codec_type_video_avcodec,
+				.decoder = codec,
+				.support_decoding = 1,
+				.support_encoding = 1, // just pretend
+			};
+		}
 
 		t_hash_table_insert(generic_ffmpeg_codecs, GINT_TO_POINTER(id), ret);
 

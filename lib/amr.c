@@ -3,18 +3,6 @@
 #include "bitstr.h"
 
 
-static int codeclib_set_av_opt_intstr(encoder_t *enc, const char *opt, str *val) {
-	int i = val ? str_to_i(val, -1) : -1;
-	if (i == -1) {
-		ilog(LOG_WARN, "Failed to parse '" STR_FORMAT "' as integer value for ffmpeg option '%s'",
-				STR_FMT0(val), opt);
-		return -1;
-	}
-	return codeclib_set_av_opt_int(enc, opt, i);
-}
-
-
-
 static const unsigned int amr_bitrates[AMR_FT_TYPES] = {
 	4750, // 0
 	5150, // 1
@@ -125,8 +113,7 @@ static bool amr_format_parse(struct rtp_codec_format *f, const str *fmtp) {
 	// Per RFC 4867 section 8.1, missing fmtp parameters use defaults (bandwidth-efficient mode, no
 	// CRC, no robust-sorting, no interleaving). Parse whatever is present. Absent fields keep their
 	// defaults.
-	if (fmtp && fmtp->len)
-		codeclib_key_value_parse(fmtp, true, amr_parse_format_cb, f);
+	codeclib_key_value_parse(fmtp, amr_parse_format_cb, f);
 	return true;
 }
 static void amr_set_encdec_options(codec_options_t *opts, codec_def_t *def) {
@@ -155,21 +142,17 @@ static void amr_set_enc_codec_options(str *key, str *value, void *data) {
 		; // not an encoder option
 	else if (!str_cmp(key, "mode-change-interval"))
 		; // not an encoder option
-	else {
-		// our string might not be null terminated
-		char *s = g_strdup_printf(STR_FORMAT, STR_FMT(key));
-		codeclib_set_av_opt_intstr(enc, s, value);
-		g_free(s);
-	}
+	else
+		codeclib_set_av_opt_intstr(enc, key, value);
 }
-static void amr_set_enc_options(encoder_t *enc, const str *codec_opts) {
+static bool amr_set_enc_options(encoder_t *enc, const str *codec_opts) {
 	amr_set_encdec_options(&enc->codec_options, enc->def);
 
-	codeclib_key_value_parse(codec_opts, true, amr_set_enc_codec_options, enc);
+	codeclib_key_value_parse(codec_opts, amr_set_enc_codec_options, enc);
 
 	// if a mode-set was given, pick the highest supported bitrate
 	if (enc->format_options.amr.mode_set) {
-		int max_bitrate = enc->avc.avcctx->bit_rate;
+		int max_bitrate = enc->bitrate;
 		int use_bitrate = 0;
 		for (int i = 0; i < AMR_FT_TYPES; i++) {
 			if (!(enc->format_options.amr.mode_set & (1 << i)))
@@ -189,13 +172,15 @@ static void amr_set_enc_options(encoder_t *enc, const str *codec_opts) {
 		else {
 			ilog(LOG_DEBUG, "Using %i as initial %s bitrate based on mode-set",
 					use_bitrate, enc->def->rtpname);
-			enc->avc.avcctx->bit_rate = use_bitrate;
+			enc->bitrate = use_bitrate;
 		}
 	}
+
+	return true;
 }
 static void amr_set_dec_options(decoder_t *dec, const str *codec_opts) {
 	amr_set_encdec_options(&dec->codec_options, dec->def);
-	codeclib_key_value_parse(codec_opts, true, amr_set_dec_codec_options, dec);
+	codeclib_key_value_parse(codec_opts, amr_set_dec_codec_options, dec);
 }
 static int amr_mode_set_cmp(unsigned int a, unsigned int b) {
 	if (a && b) {
@@ -301,7 +286,7 @@ static void amr_bitrate_tracker(decoder_t *dec, unsigned int ft) {
 
 	dec->avc.amr.bitrate_tracker[ft]++;
 }
-static int amr_decoder_input(decoder_t *dec, const str *data, frame_q *out) {
+static int amr_decoder_input(decoder_t *dec, const str *data, frame_q *out, bool mark) {
 	const char *err = NULL;
 	g_auto(GQueue) toc = G_QUEUE_INIT;
 
@@ -426,7 +411,7 @@ static int amr_decoder_input(decoder_t *dec, const str *data, frame_q *out) {
 		if (bits == 40) {
 			// SID
 			if (dec->dtx.method_id == DTX_NATIVE) {
-				if (avc_decoder_input(dec, &frame, out))
+				if (avc_decoder_input(dec, &frame, out, mark))
 					goto err;
 			}
 			else {
@@ -436,7 +421,7 @@ static int amr_decoder_input(decoder_t *dec, const str *data, frame_q *out) {
 			}
 		}
 		else {
-			if (avc_decoder_input(dec, &frame, out))
+			if (avc_decoder_input(dec, &frame, out, mark))
 				goto err;
 		}
 
@@ -541,8 +526,8 @@ static void amr_encoder_got_packet(encoder_t *enc) {
 	amr_encoder_mode_change(enc);
 	enc->avc.amr.pkt_seq++;
 }
-static int packetizer_amr(AVPacket *pkt, GString *buf, str *output, size_t num_bytes, encoder_t *enc,
-		int64_t *__restrict pts, int64_t *__restrict duration)
+static int packetizer_amr_fn(AVPacket *pkt, str *output, size_t num_bytes, encoder_t *enc,
+		int64_t *__restrict pts, int64_t *__restrict duration, bool *mark)
 {
 	assert(pkt->size >= 1);
 
@@ -619,13 +604,19 @@ static int packetizer_amr(AVPacket *pkt, GString *buf, str *output, size_t num_b
 
 	return 0;
 }
+
+packetizer_t packetizer_amr = {
+	.fn = packetizer_amr_fn,
+};
+
+
 static int amr_dtx(decoder_t *dec, frame_q *out, int ptime) {
 	// ignore ptime, must be 20
 	ilog(LOG_DEBUG, "pushing empty/lost frame to AMR decoder");
 	unsigned char frame_buf[1];
 	frame_buf[0] = 0xf << 3; // no data
 	str frame = STR_CONST_BUF(frame_buf);
-	if (avc_decoder_input(dec, &frame, out))
+	if (avc_decoder_input(dec, &frame, out, false))
 		ilog(LOG_WARN | LOG_FLAG_LIMIT, "Error while writing 'no data' frame to AMR decoder");
 	return 0;
 }
@@ -662,7 +653,7 @@ static const codec_def_t amr = {
 		.format_parse = amr_format_parse,
 		.format_cmp = amr_format_cmp,
 		.default_fmtp = "octet-align=1;mode-change-capability=2",
-		.packetizer = packetizer_amr,
+		.packetizer = &packetizer_amr,
 		.bits_per_sample = 2, // max is 12200 / 8000 = 1.525 bits per sample, rounded up
 		.media_type = MT_AUDIO,
 		.codec_type = &codec_type_amr,
@@ -689,7 +680,7 @@ static const codec_def_t amr_wb = {
 		.format_parse = amr_format_parse,
 		.format_cmp = amr_format_cmp,
 		.default_fmtp = "octet-align=1;mode-change-capability=2",
-		.packetizer = packetizer_amr,
+		.packetizer = &packetizer_amr,
 		.bits_per_sample = 2, // max is 23850 / 16000 = 1.490625 bits per sample, rounded up
 		.media_type = MT_AUDIO,
 		.codec_type = &codec_type_amr,
