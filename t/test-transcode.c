@@ -99,7 +99,7 @@ static void __start(const char *file, int line) {
 	obj_hold(&call);
 	call.tags = str_ml_ht_new();
 	call.callid = STR("test-call");
-	bencode_buffer_init(&call.buffer);
+	arena_init(&call.buffer, g_malloc, g_free);
 	call_memory_arena_set(&call);
 	ml_A = __monologue_create(&call, &call.callid);
 	ml_B = __monologue_create(&call, &call.callid);
@@ -167,7 +167,7 @@ static void __sdp_pt_fmt(int num, str codec, int clockrate, int channels, str fu
 		.channels = channels,
 		.format_parameters = *fmtdup,
 		.codec_opts = STR_NULL,
-		.rtcp_fb = G_QUEUE_INIT,
+		.rtcp_fb = TYPED_GQUEUE_INIT,
 		.ptime = 0,
 		.bitrate = 0,
 		.codec_def = NULL,
@@ -395,7 +395,7 @@ static void end(void) {
 	if (ml_B)
 		__monologue_free(ml_B);
 	__cleanup();
-	bencode_buffer_free(&call.buffer);
+	arena_free(&call.buffer);
 	call_memory_arena_release();
 	printf("\n");
 }

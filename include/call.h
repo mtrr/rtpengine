@@ -255,6 +255,7 @@ enum {
 #define CALL_FLAG_BLOCK_MEDIA			(1LL << 28)
 #define CALL_FLAG_SILENCE_MEDIA			(1LL << 29)
 #define CALL_FLAG_NO_REC_DB			(1LL << 30)
+#define CALL_FLAG_FORCE_STRIP_EXTMAP		(1LL << 31)
 
 /* access macros */
 #define SP_ISSET(p, f)		bf_isset(&(p)->sp_flags, SP_FLAG_ ## f)
@@ -306,7 +307,7 @@ enum block_dtmf_mode {
 #include "crypto.h"
 #include "dtls.h"
 #include "dtmf.h"
-#include "arena.h"
+#include "memory_arena.h"
 #include "ssrc.h"
 
 
@@ -1022,7 +1023,6 @@ G_DEFINE_AUTO_CLEANUP_CLEAR_FUNC(call_q, call_q_unlock_release);
 #include "rtp.h"
 
 #define call_malloc memory_arena_alloc
-#define call_dup memory_arena_dup
 
 #define call_strdup memory_arena_strdup
 #define call_strdup_str memory_arena_strdup_str
@@ -1059,7 +1059,7 @@ INLINE void call_memory_arena_release(void) {
 		return;
 	obj_put(call_memory_arena);
 	call_memory_arena = NULL;
-	memory_arena = &rtpe_arena;
+	memory_arena = NULL;
 }
 INLINE void call_memory_arena_set(call_t *c) {
 	call_memory_arena_release();
