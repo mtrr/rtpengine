@@ -676,7 +676,7 @@ static const char *__make_transform_handler(struct codec_handler *handler) {
 	g_string_append(req, "e6:outputd5:codec");
 	append_pt(req, &handler->dest_pt);
 
-	__auto_type ps = tfh->transform_media->streams.head->data;
+	__auto_type ps = tfh->transform_media->streams.head;
 	__auto_type sock = &ps->selected_sfd->socket;
 
 	g_string_append(req, "eee11:destinationd");
@@ -744,7 +744,7 @@ static const char *__make_transform_handler(struct codec_handler *handler) {
 		return "'transform' response media contained invalid 'address'";
 	tfh->remote.port = port;
 
-	ps = tfh->transform_media->streams.head->data;
+	ps = tfh->transform_media->streams.head;
 	ps->advertised_endpoint = ps->endpoint = tfh->remote;
 	PS_SET(ps, FILLED);
 
@@ -2209,6 +2209,13 @@ static int handler_func_passthrough(struct codec_handler *h, struct media_packet
 	}
 
 	ML_CLEAR(mp->media->monologue, DTMF_INJECTION_ACTIVE);
+
+	// substitute a fixed egress SSRC. done here rather than in the SSRC
+	// passthrough handler as that one is only built with transcoding support.
+	if (mp->rtp && mp->media_out->fixed_egress_ssrc && mp->ssrc_out) {
+		mp->rtp->ssrc = htonl(mp->ssrc_out->h.ssrc);
+		mp->rtp->seq_num = htons(ntohs(mp->rtp->seq_num) + mp->ssrc_out->seq_diff);
+	}
 
 	__buffer_delay_raw(h->delay_buffer, h, codec_add_raw_packet, mp, h->source_pt.clock_rate);
 
