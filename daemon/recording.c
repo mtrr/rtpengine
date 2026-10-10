@@ -278,7 +278,7 @@ static void update_call_field(call_t *call, str *dst_field, const str *src_field
 		return;
 
 	if (src_field && src_field->len && str_cmp_str(src_field, dst_field))
-		*dst_field = call_str_cpy(src_field);
+		memory_arena_str_cpy_free(dst_field, src_field);
 
 	if (call->recording && dst_field->len) {
 		va_list ap;
@@ -346,11 +346,13 @@ static void rec_setup_monologue(struct call_monologue *ml) {
 	__auto_type audio = ml->audio;
 	if (!audio)
 		return;
+#ifdef WITH_TRANSCODING
 	if (audio->players[MP_REC]) {
 		bool ret = media_player_start(audio->players[MP_REC]);
 		if (!ret)
 			ilog(LOG_WARN, "Failed to start media player for recording announcement");
 	}
+#endif
 }
 
 // lock must be held
@@ -374,8 +376,8 @@ void recording_start_daemon(call_t *call) {
 		char rand_str[rand_bytes * 2 + 1];
 		rand_hex_str(rand_str, rand_bytes);
 		g_autoptr(char) meta_prefix = g_strdup_printf("%s-%s", escaped_callid, rand_str);
-		call->recording_meta_prefix = call_str_cpy(STR_PTR(meta_prefix));
-		call->recording_random_tag = call_str_cpy(&STR_CONST(rand_str));
+		call->recording_meta_prefix = memory_arena_str_cpy_lw(STR_PTR(meta_prefix));
+		call->recording_random_tag = memory_arena_str_cpy_lw(&STR_CONST(rand_str));
 	}
 
 	_rm(init_struct, call);
@@ -858,12 +860,22 @@ void recording_finish(call_t *call, bool discard) {
 
 	// clear the meta prefix to ensure that pcaps for subsequent
 	// start recordings dont overwrite previous ones
+	memory_arena_free_lw(call->recording_meta_prefix.s);
 	call->recording_meta_prefix = STR_NULL;
+	memory_arena_free_lw(call->recording_random_tag.s);
+	call->recording_random_tag = STR_NULL;
+
 	// also clear per-recording path overrides so they are not
 	// inadvertently reused if the next start recording omits them
+	memory_arena_free_lw(call->recording_file.s);
 	call->recording_file = STR_NULL;
+	memory_arena_free_lw(call->recording_path.s);
 	call->recording_path = STR_NULL;
+	memory_arena_free_lw(call->recording_pattern.s);
 	call->recording_pattern = STR_NULL;
+
+	memory_arena_free_lw(call->metadata.s);
+	call->metadata = STR_NULL;
 }
 
 

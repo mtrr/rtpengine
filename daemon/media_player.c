@@ -685,7 +685,9 @@ static void media_player_kernel_player_start(struct media_player *mp) {
 	media_player_kernel_player_start_now(mp);
 }
 
-static void media_player_cached_reader_start(struct media_player *mp, str_case_value_ht codec_set) {
+static void media_player_cached_reader_start(struct media_player *mp, str_case_value_ht codec_set,
+		const struct rtp_payload_type *pt)
+{
 	struct media_player_cache_entry *entry = mp->cache_entry;
 	const rtp_payload_type *dst_pt = &entry->coder.handler->dest_pt;
 
@@ -698,7 +700,7 @@ static void media_player_cached_reader_start(struct media_player *mp, str_case_v
 
 	// create dummy codec handler and start timer
 
-	mp->coder.handler = codec_handler_make_dummy(&entry->coder.handler->dest_pt, mp->media, codec_set);
+	mp->coder.handler = codec_handler_make_dummy(pt, mp->media, codec_set);
 
 	mp->run_func = media_player_read_decoded_packet;
 	mp->next_run = rtpe_now;
@@ -747,9 +749,13 @@ static bool media_player_cache_get_entry(struct media_player *mp,
 		= t_hash_table_lookup(media_player_cache, &lookup);
 
 	if (entry) {
-		obj_hold(entry); // ref in mp->cache_entry
-		media_player_cached_reader_start(mp, codec_set);
-		return true;
+		if (entry->coder.handler) {
+			obj_hold(entry); // ref in mp->cache_entry
+			media_player_cached_reader_start(mp, codec_set, dst_pt);
+			return true;
+		}
+		// cache entry exists but failed to initialised. we can try again.
+		t_hash_table_remove(media_player_cache, &lookup);
 	}
 
 	// initialise object
@@ -946,7 +952,7 @@ static bool media_player_cache_entry_init(struct media_player *mp, const rtp_pay
 	// use low priority (10 nice)
 	thread_create_detach_prio(media_player_cache_entry_decoder_thread, obj_get(entry), NULL, 10, "mp decoder");
 
-	media_player_cached_reader_start(mp, codec_set);
+	media_player_cached_reader_start(mp, codec_set, dst_pt);
 
 	return true;
 }
@@ -1595,6 +1601,7 @@ bool media_player_play(struct media_player *mp, media_player_opts_t *opts) {
 }
 
 
+#ifdef WITH_TRANSCODING
 /**
  * When to_ml is given, check MoH capabilities of it,
  * because then an offerer wants to use them instead of its own (from_ml).
@@ -1612,10 +1619,10 @@ static bool call_ml_wants_moh(struct call_monologue *from_ml, struct call_monolo
 	return false;
 }
 
+
 static bool call_ml_stops_moh(struct call_monologue *from_ml, struct call_monologue *to_ml,
 		enum ng_opmode opmode)
 {
-#ifdef WITH_TRANSCODING
 	if (opmode != OP_OFFER)
 		return false;
 	if (call_ml_sendonly_inactive(from_ml))
@@ -1628,9 +1635,8 @@ static bool call_ml_stops_moh(struct call_monologue *from_ml, struct call_monolo
 		return false;
 
 	return true;
-#endif
-	return false;
 }
+
 
 /**
  * MOH_ZEROCONN: check if originator wants to advertise zero address during moh.
@@ -1642,7 +1648,6 @@ static bool call_ml_stops_moh(struct call_monologue *from_ml, struct call_monolo
  *  and audio type.
  */
 static void call_ml_moh_handle_flags(struct call_monologue *from_ml, struct call_monologue *to_ml) {
-#ifdef WITH_TRANSCODING
 	/* if from_ml not given, then it's a reflected MoH, use capabilities of to_ml */
 	struct call_monologue *moh_ml = from_ml ? : to_ml;
 
@@ -1682,8 +1687,9 @@ check_next:
 				bf_set(&audio->media_flags, MEDIA_FLAG_REAL_SENDONLY);
 		}
 	}
-#endif
 }
+#endif
+
 
 const char *call_check_moh(struct call_monologue *from_ml, struct call_monologue *to_ml,
 	sdp_ng_flags *flags)
@@ -1732,13 +1738,12 @@ const char *call_check_moh(struct call_monologue *from_ml, struct call_monologue
 		call_stop_media_for_ml(to_ml, MP_DEFAULT);
 		ilog(LOG_DEBUG, "Music on hold stopped with coming SDP offer.");
 	}
-	return NULL;
-#else
-	return NULL;
 #endif
+	return NULL;
 }
 
 
+#ifdef WITH_TRANSCODING
 static void set_monologue_media(struct call_monologue *ml, bool allow_inactive) {
 	ml->audio = NULL;
 	ml->video = NULL;
@@ -1762,6 +1767,8 @@ static void set_monologue_media(struct call_monologue *ml, bool allow_inactive) 
 			return;
 	}
 }
+#endif
+
 
 const char *call_play_media_for_ml(struct call_monologue *ml, unsigned int mp_idx,
 		media_player_opts_t *opts, sdp_ng_flags *flags)

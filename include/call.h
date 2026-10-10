@@ -22,6 +22,7 @@
 #include "types.h"
 
 #include "nft_rtpengine.h"
+#include "common.h"
 
 #define UNDEFINED ((unsigned int) -1)
 
@@ -106,12 +107,6 @@ enum {
 
 #define ERROR_NO_FREE_PORTS	-100
 #define ERROR_NO_FREE_LOGS	-101
-
-#ifndef RTP_LOOP_PROTECT
-#define RTP_LOOP_PROTECT	28 /* number of bytes */
-#define RTP_LOOP_PACKETS	2  /* number of packets */
-#define RTP_LOOP_MAX_COUNT	30 /* number of consecutively detected dupes to trigger protection */
-#endif
 
 #define IS_FOREIGN_CALL(c) CALL_ISSET(c, FOREIGN)
 #define IS_OWN_CALL(c) (!IS_FOREIGN_CALL(c))
@@ -404,13 +399,6 @@ typedef IQUEUE(struct endpoint_map, media_link) endpoints_in_media_q;
 typedef IQUEUE(struct endpoint_map, call_link) endpoints_in_call_q;
 
 
-struct loop_protector {
-	unsigned int		len;
-	unsigned char		buf[RTP_LOOP_PROTECT];
-	int64_t			recv_us;
-};
-
-
 TYPED_GHASHTABLE_PROTO(rtp_stats_ht, void, struct rtp_stats)
 
 /**
@@ -462,9 +450,7 @@ struct packet_stream {
 
 #if RTP_LOOP_PROTECT
 	/* LOCK: ps->lock: */
-	unsigned int		lp_idx;
-	struct loop_protector	lp_buf[RTP_LOOP_PACKETS];
-	unsigned int		lp_count;
+	struct loop_protector	loop_protector;
 #endif
 
 	X509			*dtls_cert;				/* LOCK: ps->lock */
@@ -581,7 +567,9 @@ struct call_media {
 	struct t38_gateway	*t38_gateway;
 	struct audio_player	*audio_player;
 	struct codec_handler	*t38_handler;
+#ifdef WITH_TRANSCODING
 	struct media_player	*players[MP_COUNT];
+#endif
 
 	unsigned int		buffer_delay;
 
@@ -704,6 +692,8 @@ struct call_monologue {
 typedef IQUEUE(struct call_monologue, link) monologues_in_call_q;
 
 TYPED_GHASHTABLE(str_ml_ht, str, struct call_monologue, str_hash, str_equal, NULL, NULL)
+TYPED_GHASHTABLE(alloc_str_ml_ht, str, struct call_monologue, str_hash, str_equal,
+		memory_arena_str_dup_free_lw, NULL)
 
 struct sdp_fragment;
 TYPED_GQUEUE(fragment, struct sdp_fragment)
@@ -814,7 +804,7 @@ struct call {
 	str_ml_ht		tags;
 	str_ml_ht		viabranches;
 	str_ml_ht		labels;
-	str_ml_ht		sdps;
+	alloc_str_ml_ht		sdps;
 	endpoint_ml_ht		endpoints;
 	fragments_ht		sdp_fragments;
 	streams_in_call_q	streams;
@@ -897,6 +887,7 @@ struct media_subscription *call_ml_get_top_ms(struct call_monologue *ml);
 bool call_ml_sendonly_inactive(struct call_monologue *ml);
 struct media_subscription *call_media_get_top_ms(struct call_media *cm);
 struct media_subscription *call_get_media_subscription(subscription_ht ht, struct call_media *cm);
+bool media_has_inject_subscriptions(const struct call_media *media);
 struct call_monologue *ml_medias_subscribed_to_single_ml(struct call_monologue *ml);
 
 __attribute__((nonnull(1)))
@@ -1041,10 +1032,6 @@ G_DEFINE_AUTO_CLEANUP_CLEAR_FUNC(call_q, call_q_unlock_release);
 #include "str.h"
 #include "rtp.h"
 
-#define call_malloc memory_arena_alloc
-
-#define call_strdup memory_arena_strdup
-#define call_strdup_str memory_arena_strdup_str
 #define call_str_cpy_len memory_arena_str_cpy_len
 #define call_str_cpy memory_arena_str_cpy
 #define call_str_cpy_c memory_arena_str_cpy_c

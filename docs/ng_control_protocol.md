@@ -1385,6 +1385,8 @@ Spaces in each string may be replaced by hyphens.
     its own SSRC mid-call is still forwarded under the same one, with the
     sequence numbering carried across the change.
 
+    The same values are reported per media in the `query` response.
+
     Intended for feeding media into a system that has to bind a receiver to an
     SSRC up front, such as a WebRTC selective forwarding unit.
 
@@ -2049,6 +2051,12 @@ The response dictionary contains the following keys:
 
 			If the protocol is recognized by *rtpengine*, this string contains it.
 			Usually `RTP/AVP` or `RTP/SAVPF`.
+
+		+ `fixed egress SSRC`
+
+			The SSRC used for all RTP sent towards this media, if the
+			`fixed egress SSRC` flag was given. Reported as soon as the flag
+			takes effect, before any media has been forwarded.
 
 		+ `flags`
 
@@ -2792,7 +2800,9 @@ An optional key `source-call-id` can be given to identify the source
 participant in a different call. In this case both calls are merged internally
 before creating the injection.
 
-The command currently applies to audio media only.
+The command currently applies to audio media only. Mixing requires transcoding
+support and uses the audio player with the configured `--audio-buffer-length`
+and `--audio-buffer-delay` settings.
 
 Example:
 
@@ -2809,6 +2819,11 @@ Example:
 ## `inject stop` Message
 
 Stops one-way media injection previously started by `inject start`.
+
+Deleting the source participant or removing the injection with `unsubscribe`
+also stops the injection. Other injections and active media playback are
+preserved. The implicitly enabled audio player is stopped when no longer needed;
+independent audio-player settings continue to apply.
 
 The same participant selection keys as for `inject start` must be provided:
 

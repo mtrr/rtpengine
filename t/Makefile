@@ -88,10 +88,10 @@ include ../lib/common.Makefile
 	daemon-tests-transform daemon-tests-http daemon-tests-heuristic daemon-tests-asymmetric \
 	daemon-tests-dtx-no-shift daemon-tests-rtcp daemon-tests-redis-subscribe daemon-tests-rtp-ext daemon-tests-ssrc \
 	daemon-tests-bundle daemon-tests-dtls daemon-tests-rollback \
-	daemon-tests-rollback-redis \
-	daemon-tests-recording daemon-tests-create daemon-tests-alias \
+	daemon-tests-rollback-redis daemon-tests-redis-srtp-index \
+	daemon-tests-recording daemon-tests-create daemon-tests-created-subscriptions daemon-tests-alias \
 	daemon-tests-kernel-api \
-	daemon-tests-video
+	daemon-tests-video daemon-tests-inject daemon-tests-dtx-dtmf
 
 TESTS := test-bitstr aes-crypt aead-aes-crypt test-const_str_hash.strhash
 ifeq ($(with_transcoding),yes)
@@ -141,11 +141,12 @@ daemon-tests: daemon-tests-main daemon-tests-jb daemon-tests-pubsub daemon-tests
 	daemon-tests-transcode-config daemon-tests-codec-prefs daemon-tests-http daemon-tests-heuristic \
 	daemon-tests-asymmetric daemon-tests-rtcp daemon-tests-redis-subscribe daemon-tests-rtp-ext daemon-tests-ssrc \
 	daemon-tests-bundle daemon-tests-dtls daemon-tests-rollback daemon-tests-rollback-redis \
-	daemon-tests-recording daemon-tests-create \
-	daemon-tests-dtx daemon-tests-dtx-cn daemon-tests-dtx-no-shift \
+	daemon-tests-redis-srtp-index \
+	daemon-tests-recording daemon-tests-create daemon-tests-created-subscriptions \
+	daemon-tests-dtx daemon-tests-dtx-cn daemon-tests-dtx-no-shift daemon-tests-dtx-dtmf \
 	daemon-tests-alias \
 	daemon-tests-kernel-api \
-	daemon-tests-video
+	daemon-tests-video daemon-tests-inject
 
 daemon-test-deps:	tests-preload.so
 	$(MAKE) -C ../daemon
@@ -162,6 +163,12 @@ daemon-tests-rollback-redis:	daemon-test-deps
 	RTPE_REDIS_FORMAT=json ./auto-test-helper "$@-json" \
 		perl -I../perl auto-daemon-tests-rollback-redis.pl
 
+daemon-tests-redis-srtp-index:	daemon-test-deps
+	RTPE_REDIS_FORMAT=native ./auto-test-helper "$@-native" \
+		perl -I../perl auto-daemon-tests-redis-srtp-index.pl
+	RTPE_REDIS_FORMAT=json ./auto-test-helper "$@-json" \
+		perl -I../perl auto-daemon-tests-redis-srtp-index.pl
+
 daemon-tests-jb:	daemon-test-deps
 	./auto-test-helper "$@" perl -I../perl auto-daemon-tests-jb.pl
 
@@ -174,6 +181,9 @@ daemon-tests-asymmetric:	daemon-test-deps
 daemon-tests-dtx:	daemon-test-deps
 	./auto-test-helper "$@" perl -I../perl auto-daemon-tests-dtx.pl
 
+daemon-tests-dtx-dtmf:	daemon-test-deps
+	./auto-test-helper "$@" perl -I../perl auto-daemon-tests-dtx-dtmf.pl
+
 daemon-tests-dtx-no-shift:	daemon-test-deps
 	./auto-test-helper "$@" perl -I../perl auto-daemon-tests-dtx-no-shift.pl
 
@@ -185,6 +195,9 @@ daemon-tests-pubsub:	daemon-test-deps
 
 daemon-tests-create:	daemon-test-deps
 	./auto-test-helper "$@" perl -I../perl auto-daemon-tests-create.pl
+
+daemon-tests-created-subscriptions:	daemon-test-deps
+	./auto-test-helper "$@" perl -I../perl auto-daemon-tests-created-subscriptions.pl
 
 daemon-tests-alias:	daemon-test-deps
 	./auto-test-helper "$@" perl -I../perl auto-daemon-tests-alias.pl
@@ -282,6 +295,9 @@ daemon-tests-evs-dtx:	daemon-test-deps
 
 daemon-tests-video:	daemon-test-deps
 	./auto-test-helper "$@" perl -I../perl auto-daemon-tests-video.pl
+
+daemon-tests-inject:	daemon-test-deps
+	./auto-test-helper "$@" perl -I../perl auto-daemon-tests-inject.pl
 
 daemon-tests-codec-prefs:	daemon-test-deps
 	./auto-test-helper "$@" perl -I../perl auto-daemon-tests-codec-prefs.pl
@@ -395,6 +411,7 @@ test-stats:	test-stats.o \
 	../daemon/cdr.o \
 	../daemon/cli.strhash.o \
 	../daemon/codec.o \
+	../daemon/common.o \
 	../daemon/control_ng_flags_parser.o \
 	../daemon/control_ng.o \
 	../daemon/cookie_cache.o \
@@ -459,6 +476,7 @@ test-transcode:	test-transcode.o \
 	../daemon/cdr.o \
 	../daemon/cli.strhash.o \
 	../daemon/codec.o \
+	../daemon/common.o \
 	../daemon/control_ng_flags_parser.o \
 	../daemon/control_ng.o \
 	../daemon/cookie_cache.o \

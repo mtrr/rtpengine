@@ -1494,7 +1494,7 @@ static int redis_sfds(call_t *c, struct redis_list *sfds) {
 	struct local_intf *loc;
 	unsigned int loc_uid;
 	stream_fd *sfd;
-	int port, fd;
+	int port, fd, confirmed;
 	const char *err;
 
 	for (i = 0; i < sfds->len; i++) {
@@ -1545,6 +1545,9 @@ static int redis_sfds(call_t *c, struct redis_list *sfds) {
 		if (redis_hash_get_sdes_params1(&sfd->crypto.params, rh, "") == -1)
 			return -1;
 
+		if (!redis_hash_get_int(&confirmed, rh, "confirmed"))
+			sfd->confirmed = confirmed;
+
 		sfds->ptrs[i] = sfd;
 	}
 	return 0;
@@ -1555,12 +1558,19 @@ err:
 }
 
 static int redis_decode_stream_fields(struct packet_stream *ps, const struct redis_hash *rh) {
+	str s;
+	int i;
+
 	if (redis_hash_get_a64(&ps->ps_flags, rh, "ps_flags"))
 		return -1;
 	if (redis_hash_get_endpoint(&ps->endpoint, rh, "endpoint"))
 		return -1;
 	if (redis_hash_get_endpoint(&ps->advertised_endpoint, rh, "advertised_endpoint"))
 		return -1;
+	if (!redis_hash_get_str(&s, rh, "learned_endpoint") && s.len)
+		redis_hash_get_endpoint(&ps->learned_endpoint, rh, "learned_endpoint");
+	if (!redis_hash_get_int(&i, rh, "el_flags"))
+		ps->el_flags = i;
 	return 0;
 }
 
@@ -1596,39 +1606,39 @@ static void redis_decode_monologue_sdp(struct call_monologue *ml, const struct r
 	long il;
 	/* s= */
 	if (!redis_hash_get_str(&s, rh, "sdp_session_name"))
-		ml->sdp_session_name = call_str_cpy(&s);
+		memory_arena_str_cpy_free(&ml->sdp_session_name, &s);
 	/* t= */
 	if (!redis_hash_get_str(&s, rh, "sdp_session_timing"))
-		ml->sdp_session_timing = call_str_cpy(&s);
+		memory_arena_str_cpy_free(&ml->sdp_session_timing, &s);
 	/* o= */
 	if (!redis_hash_get_str(&s, rh, "sdp_orig_parsed")) {
 		ml->sdp_orig_in.parsed = 1;
 		redis_hash_get_llu(&ml->sdp_orig_in.version_num, rh, "sdp_orig_version_num");
 		if (!redis_hash_get_str(&s, rh, "sdp_orig_username"))
-			ml->sdp_orig_in.username = call_str_cpy(&s);
+			memory_arena_str_cpy_free(&ml->sdp_orig_in.username, &s);
 		if (!redis_hash_get_str(&s, rh, "sdp_orig_session_id"))
-			ml->sdp_orig_in.session_id = call_str_cpy(&s);
+			memory_arena_str_cpy_free(&ml->sdp_orig_in.session_id, &s);
 		if (!redis_hash_get_str(&s, rh, "sdp_orig_address_network_type"))
-			ml->sdp_orig_in.address.network_type = call_str_cpy(&s);
+			memory_arena_str_cpy_free(&ml->sdp_orig_in.address.network_type, &s);
 		if (!redis_hash_get_str(&s, rh, "sdp_orig_address_address_type"))
-			ml->sdp_orig_in.address.address_type = call_str_cpy(&s);
+			memory_arena_str_cpy_free(&ml->sdp_orig_in.address.address_type, &s);
 		if (!redis_hash_get_str(&s, rh, "sdp_orig_address_address"))
-			ml->sdp_orig_in.address.address = call_str_cpy(&s);
+			memory_arena_str_cpy_free(&ml->sdp_orig_in.address.address, &s);
 	}
 	/* o= last used of the other side*/
 	if (!redis_hash_get_str(&s, rh, "last_sdp_orig_parsed")) {
 		ml->sdp_orig_out.parsed = 1;
 		redis_hash_get_llu(&ml->sdp_orig_out.version_num, rh, "last_sdp_orig_version_num");
 		if (!redis_hash_get_str(&s, rh, "last_sdp_orig_username"))
-			ml->sdp_orig_out.username = call_str_cpy(&s);
+			memory_arena_str_cpy_free(&ml->sdp_orig_out.username, &s);
 		if (!redis_hash_get_str(&s, rh, "last_sdp_orig_session_id"))
-			ml->sdp_orig_out.session_id = call_str_cpy(&s);
+			memory_arena_str_cpy_free(&ml->sdp_orig_out.session_id, &s);
 		if (!redis_hash_get_str(&s, rh, "last_sdp_orig_address_network_type"))
-			ml->sdp_orig_out.address.network_type = call_str_cpy(&s);
+			memory_arena_str_cpy_free(&ml->sdp_orig_out.address.network_type, &s);
 		if (!redis_hash_get_str(&s, rh, "last_sdp_orig_address_address_type"))
-			ml->sdp_orig_out.address.address_type = call_str_cpy(&s);
+			memory_arena_str_cpy_free(&ml->sdp_orig_out.address.address_type, &s);
 		if (!redis_hash_get_str(&s, rh, "last_sdp_orig_address_address"))
-			ml->sdp_orig_out.address.address = call_str_cpy(&s);
+			memory_arena_str_cpy_free(&ml->sdp_orig_out.address.address, &s);
 	}
 
 	ml->sdp_session_bandwidth.as = (!redis_hash_get_ld(&il, rh, "sdp_session_as")) ? il : -1;
@@ -1658,13 +1668,13 @@ static int redis_tags(call_t *c, struct redis_list *tags, parser_arg arg) {
 		if (!redis_hash_get_str(&s, rh, "tag"))
 			__monologue_tag(ml, &s);
 		if (!redis_hash_get_str(&s, rh, "call_id"))
-			ml->call_id = call_str_cpy(&s);
+			memory_arena_str_cpy_free(&ml->call_id, &s);
 		if (!redis_hash_get_str(&s, rh, "via-branch"))
 			__monologue_viabranch(ml, &s);
 		if (!redis_hash_get_str(&s, rh, "label"))
-			ml->label = call_str_cpy(&s);
+			memory_arena_str_cpy_free(&ml->label, &s);
 		if (!redis_hash_get_str(&s, rh, "metadata"))
-			ml->metadata = call_str_cpy(&s);
+			memory_arena_str_cpy_free(&ml->metadata, &s);
 		redis_hash_get_time_t(&ml->deleted_us, rh, "deleted");
 		if (!redis_hash_get_int(&ii, rh, "block_dtmf"))
 			ml->block_dtmf = ii;
@@ -1915,7 +1925,7 @@ static int rbl_subs_cb(str *s, callback_arg_t dummy, struct redis_list *list, vo
 
 static int cb_tag_aliases(str *s, callback_arg_t dummy, struct redis_list *list, void *ptr) {
 	struct call_monologue *ml = ptr;
-	t_queue_push_tail(&ml->tag_aliases, call_str_dup(s));
+	t_queue_push_tail(&ml->tag_aliases, memory_arena_str_dup_lw(s));
 	return 0;
 }
 
@@ -2124,38 +2134,73 @@ static int json_link_maps(call_t *c, struct redis_list *maps,
 	return 0;
 }
 
-static const char *json_build_ssrc_iter(const ng_parser_t *parser, parser_arg dict, helper_arg arg) {
-	struct call_media *md = arg.md;
+struct ssrc_table_keys {
+	const char *list;
+	const char *srtp_index;
+	const char *srtcp_index;
+	const char *payload_type;
+};
+static const struct ssrc_table_keys ssrc_table_keys_in = {
+	.list = "ssrc_table",
+	.srtp_index = "in_srtp_index",
+	.srtcp_index = "in_srtcp_index",
+	.payload_type = "in_payload_type",
+};
+static const struct ssrc_table_keys ssrc_table_keys_out = {
+	.list = "ssrc_out_table",
+	.srtp_index = "out_srtp_index",
+	.srtcp_index = "out_srtcp_index",
+	.payload_type = "out_payload_type",
+};
 
+static void json_build_ssrc_entry(struct ssrc_hash *ht, parser_arg dict, uint32_t ssrc,
+		const struct ssrc_table_keys *k)
+{
+	struct ssrc_entry_call *se = get_ssrc(ssrc, ht);
+	if (!se)
+		return;
+	atomic_set_na(&se->stats->ext_seq, parser_get_ll(dict, k->srtp_index));
+	atomic_set_na(&se->stats->rtcp_seq, parser_get_ll(dict, k->srtcp_index));
+	payload_tracker_add(&se->tracker, parser_get_ll(dict, k->payload_type));
+	obj_put(&se->h);
+}
+
+static const char *json_build_ssrc_in_iter(const ng_parser_t *parser, parser_arg dict, helper_arg arg) {
+	json_build_ssrc_entry(&arg.md->ssrc_hash_in, dict, parser_get_ll(dict, "ssrc"),
+			&ssrc_table_keys_in);
+	return NULL;
+}
+
+static const char *json_build_ssrc_out_iter(const ng_parser_t *parser, parser_arg dict, helper_arg arg) {
+	json_build_ssrc_entry(&arg.md->ssrc_hash_out, dict, parser_get_ll(dict, "ssrc"),
+			&ssrc_table_keys_out);
+	return NULL;
+}
+
+// records without an "ssrc_out_table" list: each entry is restored into both hashes
+static const char *json_build_ssrc_legacy_iter(const ng_parser_t *parser, parser_arg dict, helper_arg arg) {
 	uint32_t ssrc = parser_get_ll(dict, "ssrc");
-	struct ssrc_entry_call *se_in = get_ssrc(ssrc, &md->ssrc_hash_in);
-	struct ssrc_entry_call *se_out = get_ssrc(ssrc, &md->ssrc_hash_out);
-
-	if (se_in) {
-		atomic_set_na(&se_in->stats->ext_seq, parser_get_ll(dict, "in_srtp_index"));
-		atomic_set_na(&se_in->stats->rtcp_seq, parser_get_ll(dict, "in_srtcp_index"));
-		payload_tracker_add(&se_in->tracker, parser_get_ll(dict, "in_payload_type"));
-		obj_put(&se_in->h);
-	}
-	if (se_out) {
-		atomic_set_na(&se_out->stats->ext_seq, parser_get_ll(dict, "out_srtp_index"));
-		atomic_set_na(&se_out->stats->rtcp_seq, parser_get_ll(dict, "out_srtcp_index"));
-		payload_tracker_add(&se_out->tracker, parser_get_ll(dict, "out_payload_type"));
-		obj_put(&se_out->h);
-	}
-
+	json_build_ssrc_entry(&arg.md->ssrc_hash_in, dict, ssrc, &ssrc_table_keys_in);
+	json_build_ssrc_entry(&arg.md->ssrc_hash_out, dict, ssrc, &ssrc_table_keys_out);
 	return NULL;
 }
 
 static int json_build_ssrc(struct call_media *md, parser_arg arg) {
 	char tmp[2048];
-	snprintf(tmp, sizeof(tmp), "ssrc_table-%u", md->unique_id);
+
+	snprintf(tmp, sizeof(tmp), "%s-%u", ssrc_table_keys_out.list, md->unique_id);
+	parser_arg out_list = redis_parser->dict_get_expect(arg, tmp, BENCODE_LIST);
+	if (out_list.gen)
+		redis_parser->list_iter(redis_parser, out_list, NULL, json_build_ssrc_out_iter, md);
+
+	snprintf(tmp, sizeof(tmp), "%s-%u", ssrc_table_keys_in.list, md->unique_id);
 	parser_arg list = redis_parser->dict_get_expect(arg, tmp, BENCODE_LIST);
 	if (!list.gen) {
 		// non-fatal for backwards compatibility
 		return 0;
 	}
-	redis_parser->list_iter(redis_parser, list, NULL, json_build_ssrc_iter, md);
+	redis_parser->list_iter(redis_parser, list, NULL,
+			out_list.gen ? json_build_ssrc_in_iter : json_build_ssrc_legacy_iter, md);
 	return 0;
 }
 
@@ -2335,7 +2380,7 @@ static void json_restore_call(struct redis *r, const str *callid, bool foreign) 
 	redis_hash_get_time_t(&c->deleted_us, &call, "deleted");
 	redis_hash_get_time_t(&c->ml_deleted_us, &call, "ml_deleted");
 	if (!redis_hash_get_str(&id, &call, "created_from"))
-		c->created_from = call_str_cpy(&id);
+		memory_arena_str_cpy_free(&c->created_from, &id);
 	if (!redis_hash_get_int(&i, &call, "block_dtmf"))
 		c->block_dtmf = i;
 	if (!redis_hash_get_a64(&a64, &call, "call_flags"))
@@ -2385,18 +2430,18 @@ static void json_restore_call(struct redis *r, const str *callid, bool foreign) 
 
 	// presence of this key determines whether we were recording at all
 	if (!redis_hash_get_str(&s, &call, "recording_meta_prefix")) {
-		c->recording_meta_prefix = call_str_cpy(&s);
+		memory_arena_str_cpy_free(&c->recording_meta_prefix, &s);
 		// coverity[check_return : FALSE]
 		redis_hash_get_str(&s, &call, "recording_metadata");
-		c->metadata = call_str_cpy(&s);
+		memory_arena_str_cpy_free(&c->metadata, &s);
 		redis_hash_get_str(&s, &call, "recording_file");
-		c->recording_file = call_str_cpy(&s);
+		memory_arena_str_cpy_free(&c->recording_file, &s);
 		redis_hash_get_str(&s, &call, "recording_path");
-		c->recording_path = call_str_cpy(&s);
+		memory_arena_str_cpy_free(&c->recording_path, &s);
 		redis_hash_get_str(&s, &call, "recording_pattern");
-		c->recording_pattern = call_str_cpy(&s);
+		memory_arena_str_cpy_free(&c->recording_pattern, &s);
 		redis_hash_get_str(&s, &call, "recording_random_tag");
-		c->recording_random_tag = call_str_cpy(&s);
+		memory_arena_str_cpy_free(&c->recording_random_tag, &s);
 		recording_start_daemon(c);
 	}
 
@@ -2764,6 +2809,26 @@ static void redis_encode_ml_basic(struct call_monologue *ml, const ng_parser_t *
 }
 
 
+static void redis_encode_ssrc_table(const ng_parser_t *parser, parser_arg root, unsigned int media_id,
+		struct ssrc_hash *ht, const struct ssrc_table_keys *k)
+{
+	char tmp[128];
+
+	LOCK(&ht->lock);
+	snprintf(tmp, sizeof(tmp), "%s-%u", k->list, media_id);
+	parser_arg list = parser->dict_add_list_dup(root, tmp);
+	for (__auto_type m = ht->nq.head; m; m = m->next) {
+		struct ssrc_entry_call *se = m->data;
+		parser_arg inner = parser->list_add_dict(list);
+
+		JSON_SET_SIMPLE("ssrc", "%" PRIu32, se->h.ssrc);
+		JSON_SET_SIMPLE(k->srtp_index, "%u", atomic_get_na(&se->stats->ext_seq));
+		JSON_SET_SIMPLE(k->srtcp_index, "%u", atomic_get_na(&se->stats->rtcp_seq));
+		JSON_SET_SIMPLE(k->payload_type, "%i", se->tracker.most[0]);
+		// XXX add rest of info
+	}
+}
+
 static parser_arg redis_encode_media_basic(struct call_media *media, const ng_parser_t *parser, parser_arg root) {
 	char tmp[128];
 
@@ -2772,24 +2837,10 @@ static parser_arg redis_encode_media_basic(struct call_media *media, const ng_pa
 	redis_encode_codec_store(parser, inner, &media->codecs);
 
 	// SSRC table dump
-	// XXX needs fixing
-	LOCK(&media->ssrc_hash_in.lock);
-	snprintf(tmp, sizeof(tmp), "ssrc_table-%u", media->unique_id);
-	parser_arg list = parser->dict_add_list_dup(root, tmp);
-	for (GList *m = media->ssrc_hash_in.nq.head; m; m = m->next) {
-		struct ssrc_entry_call *se = m->data;
-		inner = parser->list_add_dict(list);
-
-		JSON_SET_SIMPLE("ssrc", "%" PRIu32, se->h.ssrc);
-		// XXX use function for in/out
-		JSON_SET_SIMPLE("in_srtp_index", "%u", atomic_get_na(&se->stats->ext_seq));
-		JSON_SET_SIMPLE("in_srtcp_index", "%u", atomic_get_na(&se->stats->rtcp_seq));
-		JSON_SET_SIMPLE("in_payload_type", "%i", se->tracker.most[0]);
-		//JSON_SET_SIMPLE("out_srtp_index", "%u", atomic_get_na(&se->output_ctx.stats->ext_seq));
-		//JSON_SET_SIMPLE("out_srtcp_index", "%u", atomic_get_na(&se->output_ctx.stats->rtcp_seq));
-		//JSON_SET_SIMPLE("out_payload_type", "%i", se->output_ctx.tracker.most[0]);
-		// XXX add rest of info
-	}
+	redis_encode_ssrc_table(parser, root, media->unique_id, &media->ssrc_hash_in,
+			&ssrc_table_keys_in);
+	redis_encode_ssrc_table(parser, root, media->unique_id, &media->ssrc_hash_out,
+			&ssrc_table_keys_out);
 
 	snprintf(tmp, sizeof(tmp), "media-%u", media->unique_id);
 	inner = parser->dict_add_dict_dup(root, tmp);
@@ -2850,6 +2901,10 @@ static parser_arg redis_encode_stream_basic(struct packet_stream *ps, const ng_p
 	JSON_SET_SIMPLE("component","%u",ps->component);
 	JSON_SET_SIMPLE_CSTR("endpoint",endpoint_print_buf(&ps->endpoint));
 	JSON_SET_SIMPLE_CSTR("advertised_endpoint",endpoint_print_buf(&ps->advertised_endpoint));
+	JSON_SET_SIMPLE_CSTR("learned_endpoint",
+			ps->learned_endpoint.address.family
+			? endpoint_print_buf(&ps->learned_endpoint) : "");
+	JSON_SET_SIMPLE("el_flags", "%u", (unsigned int) ps->el_flags);
 
 	JSON_SET_SIMPLE("stats-packets","%" PRIu64, atomic64_get_na(&ps->stats_in->packets));
 	JSON_SET_SIMPLE("stats-bytes","%" PRIu64, atomic64_get_na(&ps->stats_in->bytes));
@@ -2933,14 +2988,10 @@ static str redis_encode_json_ml(ng_parser_ctx_t *ctx, call_t *c, void **to_free,
 
 			inner = redis_encode_stream_basic(ps, parser, root);
 
-			JSON_SET_SIMPLE_CSTR("learned_endpoint",
-					ps->learned_endpoint.address.family
-					? endpoint_print_buf(&ps->learned_endpoint) : "");
 			JSON_SET_SIMPLE_CSTR("last_local_endpoint",
 					ps->last_local_endpoint.address.family
 					? endpoint_print_buf(&ps->last_local_endpoint) : "");
 			JSON_SET_SIMPLE("ep_detect_signal", "%" PRId64, ps->ep_detect_signal);
-			JSON_SET_SIMPLE("el_flags", "%u", ps->el_flags);
 			json_update_detected_endpoints(parser, inner, ps);
 		}
 	}
@@ -3000,6 +3051,7 @@ static str redis_encode_json(ng_parser_ctx_t *ctx, call_t *c, void **to_free)
 		JSON_SET_SIMPLE_STR("logical_intf", &sfd->local_intf->logical->name);
 		JSON_SET_SIMPLE("local_intf_uid","%u", sfd->local_intf->unique_id);
 		JSON_SET_SIMPLE("stream","%u", sfd->stream->unique_id);
+		JSON_SET_SIMPLE("confirmed", "%i", sfd->confirmed);
 
 		json_update_crypto_params(parser, inner, "", &sfd->crypto.params);
 
@@ -3218,8 +3270,6 @@ static void snapshot_apply_stream(call_t *c, struct packet_stream *ps,
 	// propagated rather than ignored, so a malformed snapshot isn't applied piecemeal
 	if (redis_decode_stream_fields(ps, rh))
 		return;
-	if (!redis_hash_get_str(&s, rh, "learned_endpoint") && s.len)
-		redis_hash_get_endpoint(&ps->learned_endpoint, rh, "learned_endpoint");
 	if (!redis_hash_get_str(&s, rh, "last_local_endpoint") && s.len)
 		redis_hash_get_endpoint(&ps->last_local_endpoint, rh, "last_local_endpoint");
 
@@ -3234,8 +3284,6 @@ static void snapshot_apply_stream(call_t *c, struct packet_stream *ps,
 
 	if (!redis_hash_get_int64_t(&iv, rh, "ep_detect_signal"))
 		ps->ep_detect_signal = iv;
-	if (!redis_hash_get_int64_t(&iv, rh, "el_flags"))
-		ps->el_flags = iv;
 
 	/* only recorded when a suite is in use, so an absent one means the rejected
 	 * offer's context has to go, or a plain-RTP media keeps SRTP configured */

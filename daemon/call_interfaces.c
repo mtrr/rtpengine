@@ -151,7 +151,7 @@ fail:
 
 static void updated_created_from(call_t *c, const char *addr) {
 	if (!c->created_from.len && addr)
-		c->created_from = call_str_cpy_c(addr);
+		c->created_from = memory_arena_str_cpy_c_lw(addr);
 }
 
 static str call_update_lookup_udp(char **out, enum ng_opmode opmode, const char* addr) {
@@ -612,7 +612,7 @@ static const char *call_offer_answer_ng(ng_command_ctx_t *ctx, const char *addr)
 	updated_created_from(call, addr);
 
 	if (flags.xmlrpc_callback.len)
-		call->xmlrpc_callback = call_str_cpy(&flags.xmlrpc_callback);
+		memory_arena_str_cpy_free(&call->xmlrpc_callback, &flags.xmlrpc_callback);
 	if (flags.dtmf_log_dest.address.family)
 		call->dtmf_log_dest = flags.dtmf_log_dest;
 
@@ -647,7 +647,7 @@ static const char *call_offer_answer_ng(ng_command_ctx_t *ctx, const char *addr)
 		call_set_dtmf_block(call, from_ml, &flags);
 
 	if (flags.alias_key == AK_SDP)
-		t_hash_table_insert(call->sdps, call_str_dup(&sdp), from_ml);
+		t_hash_table_replace(call->sdps, memory_arena_str_dup_lw(&sdp), from_ml);
 	else if (flags.alias_key == AK_ADDRESS && streams.length && streams.head->data->rtp_endpoint.port)
 		t_hash_table_insert(call->endpoints, memory_arena_objdup(streams.head->data->rtp_endpoint),
 				from_ml);
@@ -960,6 +960,11 @@ static void ng_stats_media(ng_command_ctx_t *ctx, parser_arg list, const struct 
 		parser->dict_add_string(dict, "protocol", m->protocol->name);
 	if (rtp_pt)
 		parser->dict_add_str_dup(dict, "codec", &rtp_pt->encoding_with_params);
+
+	/* available right away, unlike the `egress SSRCs` list below, which only
+	 * fills in once a packet has been forwarded */
+	if (m->fixed_egress_ssrc)
+		parser->dict_add_int(dict, "fixed egress SSRC", m->fixed_egress_ssrc);
 
 	streams = parser->dict_add_list(dict, "streams");
 
@@ -1477,7 +1482,8 @@ static const char *media_block_match(call_t **call, struct call_monologue **mono
 
 	// for generic ops, handle set-label here if given
 	if (IS_OP_OTHER(flags->opmode) && flags->set_label.len && *monologue) {
-		(*monologue)->label = call_str_cpy(&flags->set_label);
+		t_hash_table_remove((*call)->labels, &(*monologue)->label);
+		memory_arena_str_cpy_free(&(*monologue)->label, &flags->set_label);
 		t_hash_table_replace((*call)->labels, &(*monologue)->label, *monologue);
 	}
 
@@ -2370,7 +2376,9 @@ const char *call_subscribe_answer_ng(ng_command_ctx_t *ctx) {
 	if (!flags.sdp.len)
 		return "No SDP body in message";
 
-	if (!sdp_parse(&flags.sdp, &parsed, &flags))
+	// Stream parameters retain slices of this SDP after the NG request is released.
+	str sdp_in = call_str_cpy(&flags.sdp);
+	if (!sdp_parse(&sdp_in, &parsed, &flags))
 		return "Failed to parse SDP";
 
 	if (!sdp_streams(&parsed, &streams, &flags))
@@ -2660,7 +2668,9 @@ const char *call_create_answer_ng(ng_command_ctx_t *ctx) {
 	if (!call)
 		return "unknown call-ID";
 
-	if (!sdp_parse(&flags.sdp, &parsed, &flags))
+	// Stream parameters retain slices of this SDP after the NG request is released.
+	str sdp_in = call_str_cpy(&flags.sdp);
+	if (!sdp_parse(&sdp_in, &parsed, &flags))
 		return "Failed to parse SDP";
 
 	if (!sdp_streams(&parsed, &streams, &flags))

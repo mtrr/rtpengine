@@ -239,8 +239,7 @@ struct transcode_packet {
 	unsigned long ts;
 	str *payload;
 	struct codec_handler *handler;
-	bool marker:1,
-	     bypass_seq:1;
+	bool bypass_seq;
 	tc_code (*packet_func)(struct codec_ssrc_handler *, struct codec_ssrc_handler *, struct transcode_packet *,
 			struct media_packet *);
 	int (*dup_func)(struct codec_ssrc_handler *, struct codec_ssrc_handler *, struct transcode_packet *,
@@ -429,6 +428,9 @@ static void __transform_handler_destroy(struct transform_handler *tfh) {
 		if (!ret || !(result = bencode_dictionary_get_str(ret, "result")).len || str_cmp(&result, "ok"))
 			ilog(LOG_WARN, "Failed to delete remote 'transform' session");
 	}
+
+	memory_arena_free_lw(tfh->call_id.s);
+	memory_arena_free_lw(tfh->tag.s);
 }
 
 static void __handler_shutdown(struct codec_handler *handler) {
@@ -711,12 +713,12 @@ static const char *__make_transform_handler(struct codec_handler *handler) {
 	str s = bencode_dictionary_get_str(ret, "call-id");
 	if (!s.len)
 		return "'transform' response didn't contain 'call-id'";
-	tfh->call_id = call_str_cpy(&s);
+	memory_arena_str_cpy_free(&tfh->call_id, &s);
 
 	s = bencode_dictionary_get_str(ret, "from-tag");
 	if (!s.len)
 		return "'transform' response didn't contain 'from-tag'";
-	tfh->tag = call_str_cpy(&s);
+	memory_arena_str_cpy_free(&tfh->tag, &s);
 
 	__auto_type remote_media = bencode_dictionary_get_expect(ret, "media", BENCODE_LIST);
 	if (!remote_media)
@@ -1423,6 +1425,26 @@ static GTree *codec_make_prefs_tree(rtp_payload_type *pt, struct codec_store *cs
 	return ret;
 }
 
+static bool codec_update_audio_player_flags(struct call_media *sink, const sdp_ng_flags *flags) {
+	bool explicit_player = MEDIA_ISSET(sink, AUDIO_PLAYER) && !MEDIA_ISSET(sink, AUDIO_PLAYER_IMPLICIT);
+	MEDIA_CLEAR(sink, AUDIO_PLAYER_IMPLICIT);
+	if (explicit_player)
+		return true;
+	MEDIA_CLEAR(sink, AUDIO_PLAYER);
+
+	bool playing = media_player_is_active(sink);
+	if (media_has_inject_subscriptions(sink)
+			|| (playing && audio_player_is_active(sink))
+			|| (rtpe_config.use_audio_player == UAP_PLAY_MEDIA
+				&& ((flags && flags->opmode == OP_PLAY_MEDIA) || playing)))
+	{
+		MEDIA_SET(sink, AUDIO_PLAYER_IMPLICIT);
+		return true;
+	}
+	return false;
+}
+
+
 /**
  * receiver - media / sink - other_media
  * call must be locked in W
@@ -1435,6 +1457,8 @@ void __codec_handlers_update(struct call_media *source, struct call_media *sink,
 
 	if (!source_ml || !sink_ml)
 		return;
+
+	bool use_audio_player = codec_update_audio_player_flags(sink, a.flags);
 
 	/* required for updating the transcoding attrs of subscriber */
 	struct media_subscription *ms = call_get_media_subscription(source->media_subscribers_ht, sink);
@@ -1492,21 +1516,6 @@ void __codec_handlers_update(struct call_media *source, struct call_media *sink,
 	source->rtcp_handler = NULL;
 	source->dtmf_count = 0;
 	GSList *passthrough_handlers = NULL;
-
-	// default choice of audio player usage is based on whether it was in use previously,
-	// overridden by signalling flags, overridden by global option
-	bool use_audio_player = !!MEDIA_ISSET(sink, AUDIO_PLAYER) && !MEDIA_ISSET(sink, AUDIO_PLAYER_IMPLICIT);
-
-	bool implicit_audio_player = false;
-	MEDIA_CLEAR(sink, AUDIO_PLAYER_IMPLICIT);
-
-	if (rtpe_config.use_audio_player == UAP_PLAY_MEDIA) {
-		// check for implicitly enabled player
-		if ((a.flags && a.flags->opmode == OP_PLAY_MEDIA) || (media_player_is_active(sink))) {
-			use_audio_player = true;
-			implicit_audio_player = true;
-		}
-	}
 
 	// first gather info about what we can send
 	g_auto(supp_ht) supplemental_sinks_store = {0};
@@ -1805,12 +1814,12 @@ sink_pt_fixed:;
 
 transcode:
 		// enable audio player if not explicitly disabled
-		if ((rtpe_config.use_audio_player == UAP_TRANSCODING
+		if (!use_audio_player && ((rtpe_config.use_audio_player == UAP_TRANSCODING
 					&& (!a.flags || a.flags->audio_player != AP_OFF))
-				|| (a.flags && a.flags->audio_player == AP_TRANSCODING))
+				|| (a.flags && a.flags->audio_player == AP_TRANSCODING)))
 		{
 			use_audio_player = true;
-			implicit_audio_player = true;
+			MEDIA_SET(sink, AUDIO_PLAYER_IMPLICIT);
 		}
 
 		if (use_audio_player) {
@@ -1862,8 +1871,6 @@ next:
 		MEDIA_CLEAR(sink, AUDIO_PLAYER);
 		audio_player_stop(sink);
 	}
-	else if (implicit_audio_player)
-		MEDIA_SET(sink, AUDIO_PLAYER_IMPLICIT);
 
 	if (is_transcoding) {
 		if (a.reset_transcoding && ms)
@@ -2265,7 +2272,7 @@ static int __handler_func_sequencer(struct media_packet *mp, struct transcode_pa
 	packet->payload = str_dup(&mp->payload);
 	uint32_t packet_ts = ntohl(mp->rtp->timestamp);
 	packet->ts = packet_ts;
-	packet->marker = (mp->rtp->m_pt & 0x80) ? true : false;
+	packet->p.marker = (mp->rtp->m_pt & 0x80) ? true : false;
 
 	atomic64_inc_na(&ssrc_in->stats->packets);
 	atomic64_add_na(&ssrc_in->stats->bytes, mp->payload.len);
@@ -2300,7 +2307,8 @@ static int __handler_func_sequencer(struct media_packet *mp, struct transcode_pa
 		seq = g_hash_table_lookup(ssrc_in->sequencers, mp->media_out);
 	if (!seq) {
 		seq = g_new0(__typeof(*seq), 1);
-		packet_sequencer_init(seq, (void (*)(seq_packet_t *)) __transcode_packet_free);
+		packet_sequencer_init(seq, (void (*)(seq_packet_t *)) __transcode_packet_free,
+				h->source_pt.codec_def->media_type == MT_VIDEO ? true : false);
 		g_hash_table_insert(ssrc_in->sequencers, mp->media_out, seq);
 		ssrc_in->media_cache = mp->media_out;
 		ssrc_in->sequencer_cache = seq;
@@ -2663,11 +2671,11 @@ skip:
 	memcpy(buf + sizeof(struct rtp_header), packet->payload->s, packet->payload->len);
 	if (packet->bypass_seq) // inject original seq
 		codec_output_rtp(mp, &ch->csch, packet->handler ? : h, buf, packet->payload->len, packet->ts,
-				(struct rtp_markers) { .marker = packet->marker },
+				(struct rtp_markers) { .marker = packet->p.marker },
 				packet->p.seq, -1, payload_type, ts_delay);
 	else // use our own sequencing
 		input_ch->codec_output_rtp_seq(mp, &ch->csch, packet->handler ? : h, buf, packet->payload->len, packet->ts,
-				(struct rtp_markers) { .marker = packet->marker },
+				(struct rtp_markers) { .marker = packet->p.marker },
 				payload_type, ts_delay);
 	mp->ssrc_out->seq_diff++;
 
@@ -2790,7 +2798,7 @@ static tc_code packet_dtmf(struct codec_ssrc_handler *ch, struct codec_ssrc_hand
 				dup->bypass_seq = false;
 				dup->ts = ts;
 				if (is_dtmf == 1)
-					dup->marker = true;
+					dup->p.marker = true;
 
 				tc_code ret = TCC_OK;
 
@@ -3423,7 +3431,8 @@ static bool __buffer_dtx(struct dtx_buffer *dtxb, struct codec_ssrc_handler *dec
 
 	unsigned long ts = packet ? packet->ts : 0;
 
-	if (!mp->ssrc_out->seq_set) {
+	// Discard entries have no packet; initialize sequencing with the first real packet.
+	if (packet && !mp->ssrc_out->seq_set) {
 		mp->ssrc_out->seq_set = true;
 		mp->ssrc_out->seq_out = packet->p.seq;
 	}
@@ -4877,7 +4886,7 @@ static tc_code __rtp_decode_direct(struct codec_ssrc_handler *ch, struct codec_s
 					packet->payload,
 					packet->ts,
 					&mp->ptime,
-					packet->marker,
+					packet->p.marker,
 					ch->handler->packet_decoded,
 					ch, mp);
 			code = ret == 0 ? TCC_OK : TCC_ERR;
@@ -4998,6 +5007,13 @@ void __codec_update_media_source_handlers(struct call_media *sink_media, struct 
 		__codec_handlers_update(source_media, sink_media, a);
 		__media_unconfirm(source_media, "updating codec source handlers");
 	}
+
+#ifdef WITH_TRANSCODING
+	if (!sink_media->media_subscriptions.head)
+		codec_update_audio_player_flags(sink_media, a.flags);
+	if (!MEDIA_ISSET(sink_media, AUDIO_PLAYER) && !MEDIA_ISSET(sink_media, AUDIO_PLAYER_IMPLICIT))
+		audio_player_stop(sink_media);
+#endif
 
 	__media_unconfirm(sink_media, "updating codec source handlers");
 }
