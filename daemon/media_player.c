@@ -25,6 +25,7 @@
 #include "bufferpool.h"
 #include "uring.h"
 #include "memory_arena.h"
+#include "audio_player.h"
 
 #define DEFAULT_AVIO_BUFSIZE 4096
 
@@ -172,8 +173,12 @@ static void media_player_shutdown(struct media_player *mp) {
 	//ilog(LOG_DEBUG, "shutting down media_player");
 	timerthread_obj_deschedule(&mp->tt_obj);
 	mp->next_run = 0;
+	mp->run_gen++;
+	mp->stop_on_ingress_armed = false;
 
-	if (mp->sink.sink) {
+	/* no handler means already shutdown (e.g. `stop media` after a `stop-on-ingress` stop),
+	 * and flushing with a NULL source would remove packets not belonging to this player */
+	if (mp->sink.sink && mp->coder.handler) {
 		unsigned int num = send_timer_flush(mp->sink.sink->send_timer, mp->coder.handler);
 		ilog(LOG_DEBUG, "%u packets removed from send queue", num);
 		// roll back seq numbers already used
@@ -217,6 +222,24 @@ long long media_player_stop(struct media_player *mp) {
 }
 
 
+/**
+ * called with call->master_lock held in R, for each RTP packet forwarded to `m`
+ */
+void media_player_check_stop_on_ingress(struct call_media *m) {
+#ifdef WITH_TRANSCODING
+	struct media_player *mp = m->players[MP_DEFAULT];
+	if (!mp || !mp->stop_on_ingress_armed)
+		return;
+	/* only the first packet schedules the stop */
+	if (atomic_exchange_na(&mp->ingress_seen, true))
+		return;
+	/* the stop needs the call locked in W, let the player's timer thread do it */
+	ilog(LOG_DEBUG, "Media received from other party, scheduling stop of media playback");
+	timerthread_obj_schedule_abs(&mp->tt_obj, rtpe_now);
+#endif
+}
+
+
 #ifdef WITH_TRANSCODING
 static void __media_player_free(struct media_player *mp) {
 	media_player_shutdown(mp);
@@ -249,7 +272,6 @@ void media_player_new(struct media_player **mpp, struct call_media *media, struc
 		mutex_init(&mp->lock);
 		mp->kernel_idx = KERNEL_IDX_NONE;
 
-		mp->run_func = media_player_read_packet; // default
 		mp->call = obj_get(media->call);
 		mp->media = media;
 		if (prev_ssrc)
@@ -301,17 +323,17 @@ struct send_timer *send_timer_new(struct packet_stream *ps) {
 }
 
 // call is locked in R
-// ssrc_out is locked
 // st->sink is locked
+// ssrc_out is NOT locked: rtcp_send_report() locks other SSRC entries (the
+// receiver report sources and the SR bookkeeping on the far media) and the
+// transcoder locks ingress before egress (__ssrc_lock_both), so holding the
+// egress lock across this call inverts the order and deadlocks against it.
 static void send_timer_rtcp(struct send_timer *st, struct ssrc_entry_call *ssrc_out) {
 	struct call_media *media = st->sink ? st->sink->media : NULL;
 	if (!media)
 		return;
 
 	rtcp_send_report(media, ssrc_out, st->sink);
-
-	ssrc_out->next_rtcp = rtpe_now;
-	ssrc_out->next_rtcp += 5000000 + (ssl_random() % 2000000);
 }
 
 struct async_send_req {
@@ -432,10 +454,17 @@ static void __send_timer_rtcp(struct send_timer *st, struct ssrc_entry_call *ssr
 	if (!ssrc_out->next_rtcp)
 		return;
 
-	LOCK(&ssrc_out->h.lock);
-	int64_t diff = ssrc_out->next_rtcp - rtpe_now;
-	if (diff < 0)
-		send_timer_rtcp(st, ssrc_out);
+	{
+		LOCK(&ssrc_out->h.lock);
+		int64_t diff = ssrc_out->next_rtcp - rtpe_now;
+		if (diff >= 0)
+			return;
+		// claim the slot before dropping the lock so that another send
+		// timer sharing this SSRC does not send a second report
+		ssrc_out->next_rtcp = rtpe_now;
+		ssrc_out->next_rtcp += 5000000 + (ssl_random() % 2000000);
+	}
+	send_timer_rtcp(st, ssrc_out);
 }
 
 static void send_timer_send_lock(struct send_timer *st, struct codec_packet *cp) {
@@ -510,9 +539,9 @@ static void media_player_coder_add_packet(struct media_player_coder *c,
 
 	int64_t duration = c->pkt->duration;
 
-	// adjust for drift caused by rounding in the duration
-	int64_t pts_drift = c->pkt->pts - c->next_pts;
-	duration += pts_drift;
+	// adjust for drift caused by rounding in the duration, not for a seek
+	if (c->next_pts != AV_NOPTS_VALUE)
+		duration += c->pkt->pts - c->next_pts;
 	c->next_pts = c->pkt->pts + duration;
 
 	int64_t duration_scaled = duration * c->avstream->codecpar->sample_rate
@@ -736,6 +765,9 @@ static bool media_player_cache_get_entry(struct media_player *mp,
 	if (mp->cache_index.type <= 0)
 		return false;
 	if (!dst_pt)
+		return false;
+	// cached packets would go out past the audio player: decode into it instead
+	if (audio_player_is_active(mp->media))
 		return false;
 
 	obj_release(mp->cache_entry);
@@ -1154,6 +1186,8 @@ void media_player_add_packet(struct media_player *mp, char *buf, size_t len,
 static int media_player_seek_first_frame(struct media_player *mp) {
 	int ret = 0;
 
+	mp->coder.next_pts = AV_NOPTS_VALUE;
+
 	int64_t ret64 = avio_seek(mp->coder.fmtctx->pb, 0, SEEK_SET);
 	if (ret64 != 0) {
 		ilog(LOG_ERR, "Failed to seek to beginning of media file");
@@ -1320,9 +1354,12 @@ static bool media_player_play_start(struct media_player *mp, const rtp_payload_t
 	if (media_player_cache_entry_init(mp, dst_pt, codec_set))
 		return true;
 
+	mp->run_func = media_player_read_packet;
 	mp->next_run = rtpe_now;
 	// give ourselves a bit of a head start with decoding
 	mp->next_run -= 50000;
+
+	mp->coder.next_pts = AV_NOPTS_VALUE;
 
 	// if start_pos is positive, try to seek to that position
 	if (mp->opts.start_pos > 0) {
@@ -1537,6 +1574,10 @@ static void __media_player_set_opts(struct media_player *mp, const media_player_
 
 	if (mp->media && mp->opts.block_egress)
 		MEDIA_SET(mp->media, BLOCK_EGRESS);
+
+	mp->run_gen++;
+	mp->stop_on_ingress_armed = mp->opts.stop_on_ingress;
+	atomic_set_na(&mp->ingress_seen, false);
 }
 
 
@@ -1826,19 +1867,23 @@ const char *call_play_media_for_ml(struct call_monologue *ml, unsigned int mp_id
 
 
 #ifdef WITH_TRANSCODING
+static long long call_stop_media_player(struct call_media *m, struct media_player *mp) {
+	long long ret = media_player_stop(mp);
+	/* restore to non-mixing if needed */
+	codec_update_media_source_handlers(m);
+	update_init_subscribers(m, NULL, NULL, OP_STOP_MEDIA);
+	/* mark MoH as already not used (it can be unset now) */
+	mp->opts.moh = 0;
+	return ret;
+}
+
 static long long call_stop_media(struct call_media *m, unsigned int mp_idx) {
 	if (!m)
 		return 0;
 	if (!m->players[mp_idx])
 		return 0;
 
-	long long ret = media_player_stop(m->players[mp_idx]);
-	/* restore to non-mixing if needed */
-	codec_update_media_source_handlers(m);
-	update_init_subscribers(m, NULL, NULL, OP_STOP_MEDIA);
-	/* mark MoH as already not used (it can be unset now) */
-	m->players[mp_idx]->opts.moh = 0;
-	return ret;
+	return call_stop_media_player(m, m->players[mp_idx]);
 }
 #endif
 
@@ -2132,22 +2177,37 @@ static void media_player_run(void *ptr) {
 	mutex_lock(&mp->lock);
 
 	bool finished = false;
-	if (mp->next_run)
+	unsigned int gen = mp->run_gen;
+	/* the media seen by the `media_player_check_stop_on_ingress()`,
+	 * like the finished playback, but the player is stopped entirely */
+	bool stop = mp->stop_on_ingress_armed && atomic_get_na(&mp->ingress_seen);
+	if (!stop && mp->next_run)
 		finished = mp->run_func(mp);
 
 	mutex_unlock(&mp->lock);
 	rwlock_unlock_r(&call->master_lock);
 
-	if (finished) {
+	if (stop || finished) {
 		rwlock_lock_w(&call->master_lock);
 
-		mp->next_run = 0;
+		/* skip if stopped or restarted after the lock was released, as the
+		 * cleanup below would cut off the new playback */
+		if (mp->run_gen == gen) {
+			if (stop) {
+				ilog(LOG_INFO, "Media received from other party, stopping media playback");
+				call_stop_media_player(mp->media, mp);
+			}
+			else {
+				mp->next_run = 0;
+				mp->stop_on_ingress_armed = false;
 
-		if (mp->opts.block_egress)
-			MEDIA_CLEAR(mp->media, BLOCK_EGRESS);
+				if (mp->opts.block_egress)
+					MEDIA_CLEAR(mp->media, BLOCK_EGRESS);
 
-		codec_update_all_source_handlers(mp->media->monologue);
-		update_init_monologue_subscribers(mp->media->monologue, OP_PLAY_MEDIA);
+				codec_update_all_source_handlers(mp->media->monologue);
+				update_init_monologue_subscribers(mp->media->monologue, OP_PLAY_MEDIA);
+			}
+		}
 
 		rwlock_unlock_w(&call->master_lock);
 	}

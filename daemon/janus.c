@@ -640,12 +640,12 @@ static const char *janus_videoroom_join(struct websocket_message *wm, struct jan
 			flags.rtcp_mux_demux = 1;
 		}
 
-		int ret = monologue_subscribe_request(&medias, dest_ml, &flags);
-		if (ret)
+		bool ok = monologue_subscribe_request(&medias, dest_ml, &flags);
+		if (!ok)
 			return "Subscribe error";
 
 		/* create SDP */
-		bool ok = sdp_create(jsep_sdp_out, dest_ml, &flags);
+		ok = sdp_create(jsep_sdp_out, dest_ml, &flags);
 
 		if (!dest_ml->janus_session)
 			dest_ml->janus_session = obj_get(session);
@@ -868,14 +868,14 @@ static const char *janus_videoroom_configure(struct websocket_message *wm, struc
 		flags.accept_any = 1;
 		flags.replace_origin_full = 1;
 
-		int ret = monologue_publish(ml, &streams, &flags);
-		if (ret)
+		bool ok = monologue_publish(ml, &streams, &flags);
+		if (!ok)
 			return "Publish error";
 
 		// XXX check there's only one audio and one video stream?
 
 		g_auto(str) sdp_out = STR_NULL;
-		bool ok = sdp_create(&sdp_out, ml, &flags);
+		ok = sdp_create(&sdp_out, ml, &flags);
 		if (!ok)
 			return "Publish error";
 
@@ -995,8 +995,8 @@ static const char *janus_videoroom_start(struct websocket_message *wm, struct ja
 	if (!dest_ml)
 		return "Subscriber not found";
 
-	int ret = monologue_subscribe_answer(dest_ml, &flags, &streams);
-	if (ret)
+	bool ok = monologue_subscribe_answer(dest_ml, &flags, &streams);
+	if (!ok)
 		return "Failed to process subscription answer";
 
 	*successp = "event";

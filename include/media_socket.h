@@ -265,7 +265,7 @@ struct sink_attrs {
 	bool rtcp_only:1;
 	bool transcoding:1;
 	bool egress:1;
-	bool inject:1;
+	bool inject:1; // XXX convert this to some other flag to indicate implicit audio player
 };
 
 struct rtpext_printer {
@@ -313,6 +313,7 @@ struct media_packet {
 	struct sink_handler sink;
 	struct media_player_cache_entry *cache_entry;
 	bool recording_egress;
+	bool dtx; // processed by the DTX timer; retain the output encoder clock
 
 	struct rtp_header *rtp;
 	struct rtcp_packet *rtcp;
@@ -401,6 +402,9 @@ const str *resolve_interface_from_peer_ip(const str *peer_ip);
 struct socket_port_link get_specific_port(unsigned int port,
 		struct intf_spec *spec, const str *label);
 
+__attribute__((nonnull(1, 4, 5)))
+bool get_specific_ports(socket_port_q *out, unsigned int num_ports, unsigned int port, struct local_intf *,
+		const str *label);
 __attribute__((nonnull(1, 3, 4)))
 bool get_consecutive_ports(socket_port_q *out, unsigned int num_ports, struct local_intf *,
 		const str *label);

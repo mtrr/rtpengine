@@ -75,6 +75,9 @@ ifeq ($(with_transcoding),yes)
 CFLAGS += $(CFLAGS_BCG729)
 LDLIBS += $(LDLIBS_BCG729)
 
+CFLAGS += $(CFLAGS_CODEC2)
+LDLIBS += $(LDLIBS_CODEC2)
+
 CFLAGS += $(CFLAGS_CODEC_CHAIN)
 LDLIBS += $(LDLIBS_CODEC_CHAIN)
 endif
@@ -82,7 +85,10 @@ endif
 CFLAGS += $(CFLAGS_MQTT)
 LDLIBS += $(LDLIBS_MQTT)
 
-SRCS := main.c kernel.c helpers.c control_tcp.c call.c control_udp.c redis.c \
+CFLAGS += $(CFLAGS_LIBHIREDIS_SSL)
+LDLIBS += $(LDLIBS_LIBHIREDIS_SSL)
+
+SRCS := main.c kernel.c helpers.c control_tcp.c call.c control_udp.c redis.c redis_sentinel.c \
 		cookie_cache.c udp_listener.c control_ng_flags_parser.c control_ng.c sdp.strhash.c stun.c rtcp.c \
 		crypto.c rtp.c call_interfaces.c dtls.c log.c cli.strhash.c graphite.c ice.c \
 		media_socket.c homer.c recording.c statistics.c cdr.c ssrc.c iptables.c tcp_listener.c \

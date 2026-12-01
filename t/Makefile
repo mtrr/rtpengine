@@ -31,6 +31,7 @@ CFLAGS += $(CFLAGS_LIBSWSCALE)
 CFLAGS += $(CFLAGS_LIBAVFILTER)
 CFLAGS += $(CFLAGS_SPANDSP)
 CFLAGS += $(CFLAGS_OPUS)
+CFLAGS += $(CFLAGS_CODEC2)
 CFLAGS += $(CFLAGS_LIBZ)
 CFLAGS += $(CFLAGS_LIBWEBSOCKETS)
 CFLAGS += $(CFLAGS_LIBEVENT)
@@ -67,6 +68,7 @@ LDLIBS += $(LDLIBS_LIBEVENT)
 LDLIBS += $(LDLIBS_LIBHIREDIS)
 LDLIBS += $(LDLIBS_MYSQL)
 LDLIBS += $(LDLIBS_BCG729)
+LDLIBS += $(LDLIBS_CODEC2)
 endif
 
 CFLAGS += $(CFLAGS_CODEC_CHAIN)
@@ -75,25 +77,80 @@ LDLIBS += $(LDLIBS_CODEC_CHAIN)
 CFLAGS += $(CFLAGS_MQTT)
 LDLIBS += $(LDLIBS_MQTT)
 
+CFLAGS += $(CFLAGS_LIBHIREDIS_SSL)
+LDLIBS += $(LDLIBS_LIBHIREDIS_SSL)
+
 COMMONOBJS := ../lib/str.o ../lib/auxlib.o ../lib/rtplib.o ../lib/loglib.o ../lib/ssllib.o
 
 include ../lib/common.Makefile
 
-.PHONY:		all-tests unit-tests daemon-tests daemon-tests \
-	daemon-tests-main daemon-tests-jb daemon-tests-dtx daemon-tests-dtx-cn daemon-tests-pubsub \
-	daemon-tests-intfs daemon-tests-stats daemon-tests-delay-buffer daemon-tests-delay-timing \
-	daemon-tests-evs daemon-tests-player-cache daemon-tests-redis daemon-tests-redis-json \
-	daemon-tests-measure-rtp daemon-tests-mos-legacy daemon-tests-mos-fullband daemon-tests-config-file \
-	daemon-tests-templ-def daemon-tests-templ-def-offer daemon-tests-t38 daemon-tests-evs-dtx \
-	daemon-tests-transform daemon-tests-http daemon-tests-heuristic daemon-tests-asymmetric \
-	daemon-tests-dtx-no-shift daemon-tests-rtcp daemon-tests-redis-subscribe daemon-tests-rtp-ext daemon-tests-ssrc \
-	daemon-tests-bundle daemon-tests-dtls daemon-tests-rollback \
-	daemon-tests-rollback-redis daemon-tests-redis-srtp-index \
-	daemon-tests-recording daemon-tests-create daemon-tests-created-subscriptions daemon-tests-alias \
+.PHONY:		all-tests \
+	unit-tests \
+	daemon-tests \
+	daemon-tests \
+	daemon-tests-main \
+	daemon-tests-jb \
+	daemon-tests-dtx \
+	daemon-tests-dtx-cn \
+	daemon-tests-pubsub \
+	daemon-tests-intfs \
+	daemon-tests-stats \
+	daemon-tests-delay-buffer \
+	daemon-tests-delay-timing \
+	daemon-tests-evs \
+	daemon-tests-player-cache \
+	daemon-tests-redis \
+	daemon-tests-redis-json \
+	daemon-tests-measure-rtp \
+	daemon-tests-mos-legacy \
+	daemon-tests-mos-fullband \
+	daemon-tests-config-file \
+	daemon-tests-templ-def \
+	daemon-tests-templ-def-offer \
+	daemon-tests-t38 \
+	daemon-tests-evs-dtx \
+	daemon-tests-transform \
+	daemon-tests-http \
+	daemon-tests-heuristic \
+	daemon-tests-asymmetric \
+	daemon-tests-dtx-no-shift \
+	daemon-tests-rtcp \
+	daemon-tests-redis-subscribe \
+	daemon-tests-rtp-ext \
+	daemon-tests-ssrc \
+	daemon-tests-bundle \
+	daemon-tests-dtls \
+	daemon-tests-rollback \
+	daemon-tests-rollback-redis \
+	daemon-tests-redis-srtp-index \
+	daemon-tests-redis-errors \
+	daemon-tests-redis-destroyed \
+	daemon-tests-redis-reconnect \
+	daemon-tests-recording \
+	daemon-tests-create \
+	daemon-tests-create-srtp \
+	daemon-tests-created-subscriptions \
+	daemon-tests-alias \
 	daemon-tests-kernel-api \
-	daemon-tests-video daemon-tests-inject daemon-tests-dtx-dtmf
+	daemon-tests-dtmf-fanout \
+	daemon-tests-dtx-rtcp \
+	daemon-tests-mixer-drift \
+	daemon-tests-dtx-clock \
+	daemon-tests-video \
+	daemon-tests-inject \
+	daemon-tests-dtx-dtmf \
+	daemon-tests-ice-force-answer \
+	daemon-tests-redis-master-only \
+	daemon-tests-redis-sentinel \
+	daemon-tests-redis-sentinel-start \
+	daemon-tests-redis-sentinel-subscribe \
+	daemon-tests-redis-repair \
+	daemon-tests-redis-repair-ids \
+	daemon-tests-redis-resync \
+	daemon-tests-redis-tls \
+	#
 
-TESTS := test-bitstr aes-crypt aead-aes-crypt test-const_str_hash.strhash
+TESTS := test-bitstr test-str aes-crypt aead-aes-crypt test-const_str_hash.strhash
 ifeq ($(with_transcoding),yes)
 TESTS += test-transcode test-dtmf-detect test-payload-tracker test-resample test-stats test-mix-buffer
 TESTS += test-sequencer
@@ -128,25 +185,77 @@ unit-tests:	$(TESTS) aead-decrypt kernel-extmap-filter
 	  exit 1 ; \
 	fi
 
-daemon-tests: daemon-tests-main daemon-tests-jb daemon-tests-pubsub daemon-tests-websocket \
-	daemon-tests-evs daemon-tests-async-tc \
-	daemon-tests-audio-player daemon-tests-audio-player-play-media \
+daemon-tests: \
+	daemon-tests-main \
+	daemon-tests-jb \
+	daemon-tests-pubsub \
+	daemon-tests-websocket \
+	daemon-tests-evs \
+	daemon-tests-async-tc \
+	daemon-tests-audio-player \
+	daemon-tests-audio-player-play-media \
 	daemon-tests-record-egress-play-media \
-	daemon-tests-intfs daemon-tests-stats daemon-tests-player-cache daemon-tests-redis \
-	daemon-tests-rtpp-flags daemon-tests-redis-json daemon-tests-measure-rtp daemon-tests-mos-legacy \
-	daemon-tests-mos-fullband daemon-tests-config-file \
-	daemon-tests-templ-def daemon-tests-templ-def-offer \
-	daemon-tests-sdp-manipulations daemon-tests-sdes-manipulations \
-	daemon-tests-sdp-orig-replacements daemon-tests-moh daemon-tests-evs-dtx daemon-tests-transform \
-	daemon-tests-transcode-config daemon-tests-codec-prefs daemon-tests-http daemon-tests-heuristic \
-	daemon-tests-asymmetric daemon-tests-rtcp daemon-tests-redis-subscribe daemon-tests-rtp-ext daemon-tests-ssrc \
-	daemon-tests-bundle daemon-tests-dtls daemon-tests-rollback daemon-tests-rollback-redis \
+	daemon-tests-intfs \
+	daemon-tests-stats \
+	daemon-tests-player-cache \
+	daemon-tests-redis \
+	daemon-tests-rtpp-flags \
+	daemon-tests-redis-json \
+	daemon-tests-measure-rtp \
+	daemon-tests-mos-legacy \
+	daemon-tests-mos-fullband \
+	daemon-tests-config-file \
+	daemon-tests-templ-def \
+	daemon-tests-templ-def-offer \
+	daemon-tests-sdp-manipulations \
+	daemon-tests-sdes-manipulations \
+	daemon-tests-sdp-orig-replacements \
+	daemon-tests-moh \
+	daemon-tests-evs-dtx \
+	daemon-tests-transform \
+	daemon-tests-transcode-config \
+	daemon-tests-codec-prefs \
+	daemon-tests-http \
+	daemon-tests-heuristic \
+	daemon-tests-asymmetric \
+	daemon-tests-rtcp \
+	daemon-tests-redis-subscribe \
+	daemon-tests-rtp-ext \
+	daemon-tests-ssrc \
+	daemon-tests-bundle \
+	daemon-tests-dtls \
+	daemon-tests-rollback \
+	daemon-tests-rollback-redis \
 	daemon-tests-redis-srtp-index \
-	daemon-tests-recording daemon-tests-create daemon-tests-created-subscriptions \
-	daemon-tests-dtx daemon-tests-dtx-cn daemon-tests-dtx-no-shift daemon-tests-dtx-dtmf \
+	daemon-tests-redis-errors \
+	daemon-tests-redis-destroyed \
+	daemon-tests-redis-reconnect \
+	daemon-tests-recording \
+	daemon-tests-create \
+	daemon-tests-create-srtp \
+	daemon-tests-created-subscriptions \
+	daemon-tests-ice-force-answer \
+	daemon-tests-dtx \
+	daemon-tests-dtx-cn \
+	daemon-tests-dtx-no-shift \
+	daemon-tests-dtx-dtmf \
+	daemon-tests-dtx-rtcp \
+	daemon-tests-mixer-drift \
+	daemon-tests-dtx-clock \
 	daemon-tests-alias \
 	daemon-tests-kernel-api \
-	daemon-tests-video daemon-tests-inject
+	daemon-tests-dtmf-fanout \
+	daemon-tests-video \
+	daemon-tests-inject \
+	daemon-tests-redis-master-only \
+	daemon-tests-redis-sentinel \
+	daemon-tests-redis-sentinel-start \
+	daemon-tests-redis-sentinel-subscribe \
+	daemon-tests-redis-repair \
+	daemon-tests-redis-repair-ids \
+	daemon-tests-redis-resync \
+	daemon-tests-redis-tls \
+	#
 
 daemon-test-deps:	tests-preload.so
 	$(MAKE) -C ../daemon
@@ -172,6 +281,9 @@ daemon-tests-redis-srtp-index:	daemon-test-deps
 daemon-tests-jb:	daemon-test-deps
 	./auto-test-helper "$@" perl -I../perl auto-daemon-tests-jb.pl
 
+daemon-tests-roc-pl:	daemon-test-deps
+	./auto-test-helper "$@" perl -I../perl auto-daemon-tests-roc-pl.pl
+
 daemon-tests-heuristic:	daemon-test-deps
 	./auto-test-helper "$@" perl -I../perl auto-daemon-tests-heuristic.pl
 
@@ -184,6 +296,18 @@ daemon-tests-dtx:	daemon-test-deps
 daemon-tests-dtx-dtmf:	daemon-test-deps
 	./auto-test-helper "$@" perl -I../perl auto-daemon-tests-dtx-dtmf.pl
 
+daemon-tests-dtx-rtcp:	daemon-test-deps
+	./auto-test-helper "$@" perl -I../perl auto-daemon-tests-dtx-rtcp.pl
+
+daemon-tests-mixer-drift:	daemon-test-deps
+	./auto-test-helper "$@" perl -I../perl auto-daemon-tests-mixer-drift.pl
+
+daemon-tests-dtmf-fanout:	daemon-test-deps
+	./auto-test-helper "$@" perl -I../perl auto-daemon-tests-dtmf-fanout.pl
+
+daemon-tests-dtx-clock:	daemon-test-deps
+	./auto-test-helper "$@" perl -I../perl auto-daemon-tests-dtx-clock.pl
+
 daemon-tests-dtx-no-shift:	daemon-test-deps
 	./auto-test-helper "$@" perl -I../perl auto-daemon-tests-dtx-no-shift.pl
 
@@ -195,6 +319,9 @@ daemon-tests-pubsub:	daemon-test-deps
 
 daemon-tests-create:	daemon-test-deps
 	./auto-test-helper "$@" perl -I../perl auto-daemon-tests-create.pl
+
+daemon-tests-create-srtp:	daemon-test-deps
+	./auto-test-helper "$@" perl -I../perl auto-daemon-tests-create-srtp.pl
 
 daemon-tests-created-subscriptions:	daemon-test-deps
 	./auto-test-helper "$@" perl -I../perl auto-daemon-tests-created-subscriptions.pl
@@ -237,6 +364,39 @@ daemon-tests-redis-subscribe:	daemon-test-deps
 
 daemon-tests-redis-json:	daemon-test-deps
 	./auto-test-helper "$@" perl -I../perl auto-daemon-tests-redis-json.pl
+
+daemon-tests-redis-errors:	daemon-test-deps
+	./auto-test-helper "$@" perl -I../perl auto-daemon-tests-redis-errors.pl
+
+daemon-tests-redis-destroyed:	daemon-test-deps
+	./auto-test-helper "$@" perl -I../perl auto-daemon-tests-redis-destroyed.pl
+
+daemon-tests-redis-reconnect:	daemon-test-deps
+	./auto-test-helper "$@" perl -I../perl auto-daemon-tests-redis-reconnect.pl
+
+daemon-tests-redis-master-only:	daemon-test-deps
+	./auto-test-helper "$@" perl -I../perl auto-daemon-tests-redis-master-only.pl
+
+daemon-tests-redis-sentinel:	daemon-test-deps
+	./auto-test-helper "$@" perl -I../perl auto-daemon-tests-redis-sentinel.pl
+
+daemon-tests-redis-sentinel-start:	daemon-test-deps
+	./auto-test-helper "$@" perl -I../perl auto-daemon-tests-redis-sentinel-start.pl
+
+daemon-tests-redis-sentinel-subscribe:	daemon-test-deps
+	./auto-test-helper "$@" perl -I../perl auto-daemon-tests-redis-sentinel-subscribe.pl
+
+daemon-tests-redis-repair:	daemon-test-deps
+	./auto-test-helper "$@" perl -I../perl auto-daemon-tests-redis-repair.pl
+
+daemon-tests-redis-repair-ids:	daemon-test-deps
+	./auto-test-helper "$@" perl -I../perl auto-daemon-tests-redis-repair-ids.pl
+
+daemon-tests-redis-resync:	daemon-test-deps
+	./auto-test-helper "$@" perl -I../perl auto-daemon-tests-redis-resync.pl
+
+daemon-tests-redis-tls:	daemon-test-deps
+	./auto-test-helper "$@" perl -I../perl auto-daemon-tests-redis-tls.pl
 
 daemon-tests-audio-player:	daemon-test-deps
 	./auto-test-helper "$@" perl -I../perl auto-daemon-tests-audio-player.pl
@@ -320,6 +480,9 @@ daemon-tests-bundle:	daemon-test-deps
 daemon-tests-dtls:	daemon-test-deps
 	./auto-test-helper "$@" perl -I../perl auto-daemon-tests-dtls.pl
 
+daemon-tests-ice-force-answer:	daemon-test-deps
+	./auto-test-helper "$@" perl -I../perl auto-daemon-tests-ice-force-answer.pl
+
 daemon-tests-recording:	daemon-test-deps
 	./auto-test-helper "$@" perl -I../perl auto-daemon-tests-recording.pl
 
@@ -327,6 +490,8 @@ daemon-tests-kernel-api:	daemon-test-deps
 	./auto-test-helper "$@" perl -I../perl auto-daemon-tests-kernel-api.pl
 
 test-bitstr:	test-bitstr.o
+
+test-str:	test-str.o
 
 test-mix-buffer:	test-mix-buffer.o \
 	$(COMMONOBJS) \
@@ -435,6 +600,7 @@ test-stats:	test-stats.o \
 	../daemon/ng_client.o \
 	../daemon/recording.o \
 	../daemon/redis.o \
+	../daemon/redis_sentinel.o \
 	../daemon/rtcp.o \
 	../daemon/rtp.o \
 	../daemon/sdp.strhash.o \
@@ -499,6 +665,7 @@ test-transcode:	test-transcode.o \
 	../daemon/ng_client.o \
 	../daemon/recording.o \
 	../daemon/redis.o \
+	../daemon/redis_sentinel.o \
 	../daemon/rtcp.o \
 	../daemon/rtp.o \
 	../daemon/sdp.strhash.o \
@@ -516,6 +683,7 @@ test-transcode:	test-transcode.o \
 	../lib/bencode.o \
 	../lib/bufferpool.o \
 	../lib/cchain.o \
+	../lib/codec2.o \
 	../lib/codeclib.o \
 	../lib/dtmflib.o \
 	../lib/g711.o \

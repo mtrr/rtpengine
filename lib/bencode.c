@@ -9,6 +9,7 @@
 #include <ctype.h>
 
 #include "helpers.h"
+#include "str.h"
 
 
 // enable to perform each allocation separately, to make debugging (valgrind...) easier
@@ -35,7 +36,7 @@ static bencode_item_t __bencode_end_marker = {
 };
 
 
-static bencode_item_t *__bencode_decode(arena_t *buf, const char *s, const char *end);
+static bencode_item_t *__bencode_decode(arena_t *buf, const char *s, const char *end, unsigned int depth);
 
 
 
@@ -358,7 +359,9 @@ static void __bencode_hash_insert(bencode_item_t *key, struct __bencode_hash *ha
 	}
 }
 
-static bencode_item_t *__bencode_decode_dictionary(arena_t *buf, const char *s, const char *end) {
+static bencode_item_t *__bencode_decode_dictionary(arena_t *buf, const char *s, const char *end,
+		unsigned int depth)
+{
 	bencode_item_t *ret, *key, *value;
 	struct __bencode_hash *hash;
 
@@ -375,7 +378,7 @@ static bencode_item_t *__bencode_decode_dictionary(arena_t *buf, const char *s, 
 	memset(hash, 0, sizeof(*hash));
 
 	while (s < end) {
-		key = __bencode_decode(buf, s, end);
+		key = __bencode_decode(buf, s, end, depth);
 		if (!key)
 			return NULL;
 		s += key->str_len;
@@ -387,7 +390,7 @@ static bencode_item_t *__bencode_decode_dictionary(arena_t *buf, const char *s, 
 
 		if (s >= end)
 			return NULL;
-		value = __bencode_decode(buf, s, end);
+		value = __bencode_decode(buf, s, end, depth);
 		if (!value)
 			return NULL;
 		s += value->str_len;
@@ -401,7 +404,9 @@ static bencode_item_t *__bencode_decode_dictionary(arena_t *buf, const char *s, 
 	return ret;
 }
 
-static bencode_item_t *__bencode_decode_list(arena_t *buf, const char *s, const char *end) {
+static bencode_item_t *__bencode_decode_list(arena_t *buf, const char *s, const char *end,
+		unsigned int depth)
+{
 	bencode_item_t *ret, *item;
 
 	if (*s != 'l')
@@ -414,7 +419,7 @@ static bencode_item_t *__bencode_decode_list(arena_t *buf, const char *s, const 
 	__bencode_list_init(ret);
 
 	while (s < end) {
-		item = __bencode_decode(buf, s, end);
+		item = __bencode_decode(buf, s, end, depth);
 		if (!item)
 			return NULL;
 		s += item->str_len;
@@ -429,7 +434,7 @@ static bencode_item_t *__bencode_decode_list(arena_t *buf, const char *s, const 
 static bencode_item_t *__bencode_decode_integer(arena_t *buf, const char *s, const char *end) {
 	long long int i;
 	const char *orig = s;
-	char *convend;
+	const char *convend;
 	bencode_item_t *ret;
 
 	if (*s != 'i')
@@ -442,21 +447,23 @@ static bencode_item_t *__bencode_decode_integer(arena_t *buf, const char *s, con
 	if (*s == '0') {
 		i = 0;
 		s++;
+		if (s >= end)
+			return NULL;
+		if (*s != 'e')
+			return NULL;
+		s++;
 		goto done;
 	}
 
-	i = strtoll(s, &convend, 10);
-	if (convend == s)
+	convend = memchr(s, 'e', end - s);
+	if (!convend || convend == s)
 		return NULL;
-	s += (convend - s);
+	i = str_to_ll(&STR_LEN(s, convend - s), 0);
+	if (i == 0)
+		return NULL;
+	s = convend + 1;
 
 done:
-	if (s >= end)
-		return NULL;
-	if (*s != 'e')
-		return NULL;
-	s++;
-
 	ret = __bencode_item_alloc(buf, 0);
 	if (!ret)
 		return NULL;
@@ -474,29 +481,34 @@ done:
 
 static bencode_item_t *__bencode_decode_string(arena_t *buf, const char *s, const char *end) {
 	unsigned long int sl;
-	char *convend;
+	const char *convend;
 	const char *orig = s;
 	bencode_item_t *ret;
+
+	if (s >= end)
+		return NULL;
 
 	if (*s == '0') {
 		sl = 0;
 		s++;
-		goto colon;
+		if (s >= end)
+			return NULL;
+		if (*s != ':')
+			return NULL;
+		s++;
+		goto done;
 	}
 
-	sl = strtoul(s, &convend, 10);
-	if (convend == s)
+	convend = memchr(s, ':', end - s);
+	if (!convend || convend == s)
 		return NULL;
-	s += (convend - s);
+	sl = str_to_ul(&STR_LEN(s, convend - s), 0);
+	if (sl == 0)
+		return NULL;
+	s = convend + 1;
 
-colon:
-	if (s >= end)
-		return NULL;
-	if (*s != ':')
-		return NULL;
-	s++;
-
-	if (s + sl > end)
+done:
+	if (sl > end - s)
 		return NULL;
 
 	ret = __bencode_item_alloc(buf, 0);
@@ -513,15 +525,17 @@ colon:
 	return ret;
 }
 
-static bencode_item_t *__bencode_decode(arena_t *buf, const char *s, const char *end) {
+static bencode_item_t *__bencode_decode(arena_t *buf, const char *s, const char *end, unsigned int depth) {
 	if (s >= end)
+		return NULL;
+	if (depth > 64) // max recursions
 		return NULL;
 
 	switch (*s) {
 		case 'd':
-			return __bencode_decode_dictionary(buf, s, end);
+			return __bencode_decode_dictionary(buf, s, end, depth + 1);
 		case 'l':
-			return __bencode_decode_list(buf, s, end);
+			return __bencode_decode_list(buf, s, end, depth + 1);
 		case 'i':
 			return __bencode_decode_integer(buf, s, end);
 		case 'e':
@@ -544,7 +558,7 @@ static bencode_item_t *__bencode_decode(arena_t *buf, const char *s, const char 
 
 bencode_item_t *bencode_decode(arena_t *buf, const char *s, size_t len) {
 	assert(s != NULL);
-	return __bencode_decode(buf, s, s + len);
+	return __bencode_decode(buf, s, s + len, 0);
 }
 
 
@@ -600,15 +614,12 @@ bencode_item_t *bencode_dictionary_get_len(bencode_item_t *dict, const char *key
 static ssize_t __bencode_string(const char *s, ssize_t offset, size_t len) {
 	size_t pos;
 	unsigned long sl;
-	char *end;
 
 	for (pos = offset; s[pos] != ':' && isdigit(s[pos]) && pos < len; ++pos);
 	if (pos == len)
 		return -1;
 
-	sl = strtoul(s + offset, &end, 10);
-	if (s + offset == end || end != s + pos)
-		return -2;
+	sl = str_to_ul(&STR_LEN(s + offset, pos - offset), 0);
 
 	if (pos + sl >= len)
 		return -1;

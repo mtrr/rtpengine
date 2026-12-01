@@ -203,7 +203,7 @@ enum {
 #define MEDIA_FLAG_END_OF_CANDIDATES		SHARED_FLAG_END_OF_CANDIDATES
 #define MEDIA_FLAG_LEGACY_OSRTP			SHARED_FLAG_LEGACY_OSRTP
 #define MEDIA_FLAG_LEGACY_OSRTP_REV		SHARED_FLAG_LEGACY_OSRTP_REV
-#define MEDIA_FLAG_TRANSCODING			(1LL << 32)
+// unused					(1LL << 32)
 #define MEDIA_FLAG_BLOCK_EGRESS			(1LL << 33)
 /* MoH sendrecv flag handling, if set then hold is on-going */
 #define MEDIA_FLAG_FAKE_SENDRECV		(1LL << 34)
@@ -390,6 +390,7 @@ struct endpoint_map {
 	unsigned int		unique_id;
 	struct endpoint		endpoint;
 	unsigned int		num_ports; // per interface
+	unsigned int		wanted_port; // first local port to open, 0 = any from the pool
 	struct logical_intf	*logical_intf;
 	sfd_intf_list_q		intf_sfds; /* list of struct sfd_intf_list - contains stream_fd list */
 	unsigned int		wildcard:1;
@@ -798,6 +799,9 @@ struct call {
 	 */
 	rwlock_t		master_lock;
 
+	// one kernelize() at a time: streams that are each other's sinks retry against each other
+	mutex_t			kernelize_lock;
+
 	/* everything below is protected by the master_lock */
 	monologues_in_call_q	monologues;
 	medias_in_call_q	medias;
@@ -928,31 +932,42 @@ __attribute__((nonnull(1)))
 call_q calls_get(const str_q *);
 __attribute__((nonnull(1)))
 call_t *calls_merge(call_q *);
+
+
 __attribute__((nonnull(2, 3)))
 int monologue_offer_answer(struct call_monologue *monologues[2], sdp_streams_q *streams, sdp_ng_flags *flags);
 __attribute__((nonnull(1, 2, 3, 4)))
 void codecs_offer_answer(struct call_media *media, struct call_media *other_media,
 		struct stream_params *sp, sdp_ng_flags *flags);
+
 __attribute__((nonnull(1, 2, 3)))
-int monologue_publish(struct call_monologue *ml, sdp_streams_q *streams, sdp_ng_flags *flags);
+bool monologue_publish(struct call_monologue *ml, sdp_streams_q *streams, sdp_ng_flags *flags);
+
 __attribute__((nonnull(1, 2, 3)))
-int monologue_subscribe_request(const medias_q *medias, struct call_monologue *dst, sdp_ng_flags *flags);
+bool monologue_subscribe_request(const medias_q *medias, struct call_monologue *dst, sdp_ng_flags *flags);
+
 __attribute__((nonnull(1, 2, 3)))
-int monologue_subscribe_answer(struct call_monologue *dst, sdp_ng_flags *flags,
+bool monologue_subscribe_answer(struct call_monologue *dst, sdp_ng_flags *flags,
 		sdp_streams_q *streams);
+
 __attribute__((nonnull(1, 3)))
-int monologue_unsubscribe(struct call_monologue *dst, struct call_monologue *src, sdp_ng_flags *);
-int monologue_inject_start(struct call_monologue *src, struct call_monologue *dst,
-		sdp_ng_flags *flags);
-int monologue_inject_stop(struct call_monologue *src, struct call_monologue *dst,
-		sdp_ng_flags *flags);
+bool monologue_unsubscribe(struct call_monologue *dst, struct call_monologue *src, sdp_ng_flags *);
 
-__attribute__((nonnull(1, 2, 3)))
-void dialogue_connect(const medias_q *, struct call_monologue *, sdp_ng_flags *);
+__attribute__((nonnull(1, 2, 3, 4)))
+bool monologue_connect(struct call_monologue *src_ml, struct call_monologue *dst_ml,
+		sdp_ng_flags *flags,
+		const struct sink_attrs *attrs);
 
-__attribute__((nonnull(1, 2, 3, 5, 6, 7)))
-void subscriber_connect(const medias_q *src_medias, struct call_monologue *dst_ml, sdp_ng_flags *flags,
-		bool directional, medias_q *upd_src_medias, medias_q *upd_dst_medias, medias_q *unconf_medias);
+__attribute__((nonnull(1, 2, 3, 4)))
+bool dialogue_connect(const medias_q *, struct call_monologue *, sdp_ng_flags *,
+		const struct sink_attrs *);
+
+__attribute__((nonnull(1, 2, 5, 6, 7, 8)))
+bool subscriber_connect(const medias_q *src_medias, struct call_monologue *dst_ml,
+		bool directional, bool bidirectional,
+		medias_q *upd_src_medias, medias_q *upd_dst_medias, medias_q *unconf_medias,
+		const struct sink_attrs *);
+
 __attribute__((nonnull(1, 2, 3, 4)))
 void subscriber_connect_finish(medias_q *upd_src_medias, medias_q *upd_dst_medias, medias_q *unconf_medias,
 		sdp_ng_flags *flags);
@@ -984,6 +999,9 @@ void call_media_unkernelize(struct call_media *media, const char *reason);
 void __monologue_unconfirm(struct call_monologue *monologue, const char *);
 void __media_unconfirm(struct call_media *media, const char *);
 
+__attribute__((nonnull(1)))
+bool call_media_is_transcoding(const struct call_media *);
+
 /* one monologue's state from before an offer, held as a call record snapshot */
 struct call_checkpoint {
 	bool pending;
@@ -1000,7 +1018,7 @@ void update_init_monologue_subscribers(struct call_monologue *ml, enum ng_opmode
 
 __attribute__((nonnull(1)))
 void update_init_subscribers(struct call_media *media, struct stream_params *sp,
-		sdp_ng_flags *flags, enum ng_opmode opmode);
+		const sdp_ng_flags *flags, enum ng_opmode opmode);
 
 int call_stream_address(GString *, struct packet_stream *ps, enum stream_address_format format,
 		const struct local_intf *ifa, bool keep_unspec);

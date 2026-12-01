@@ -230,9 +230,13 @@ struct codec_ssrc_handler {
 	// DTMF send delay
 	unsigned long dtmf_first_duration;
 
+	// for audio player output
+	resample_t ap_resampler;
+
 	uint64_t skip_pts;
 
 	bool rtp_mark;
+	bool decode_only; // consumes without replacing: doesn't move the seq offset
 };
 struct transcode_packet {
 	seq_packet_t p; // must be first
@@ -2422,14 +2426,18 @@ static int __handler_func_sequencer(struct media_packet *mp, struct transcode_pa
 		}
 
 		ssrc_in->packets_lost = seq->lost_count;
-		atomic_set_na(&ssrc_in->stats->ext_seq, seq->ext_seq);
+		// stats->ext_seq is the SRTP receive index (packet_index() in rtp.c and the
+		// kernel module) and is already updated for every received packet. The
+		// sequencer's position is an emission position that can legitimately move
+		// backwards, so it must not be written into the receive index.
 
 		ilogs(transcoding, LOG_DEBUG, "Processing RTP packet: seq %u, TS %lu",
 				packet->p.seq, packet->ts);
 
 		if (seq_ret == 1) {
 			// seq reset - update output seq. we keep our output seq clean
-			ssrc_out->seq_diff -= packet->p.seq - seq_ori;
+			if (!ch->decode_only)
+				ssrc_out->seq_diff -= packet->p.seq - seq_ori;
 			seq_ret = 0;
 		}
 
@@ -2666,9 +2674,10 @@ static int codec_add_dtmf_packet(struct codec_ssrc_handler *ch, struct codec_ssr
 
 skip:
 	ssrc_entry_release(output_ch);
+	size_t ext_len = mp->sink.rtpext->length(mp);
 	char *buf = bufferpool_alloc(media_bufferpool,
-			packet->payload->len + sizeof(struct rtp_header) + RTP_BUFFER_TAIL_ROOM);
-	memcpy(buf + sizeof(struct rtp_header), packet->payload->s, packet->payload->len);
+			packet->payload->len + sizeof(struct rtp_header) + ext_len + RTP_BUFFER_TAIL_ROOM);
+	memcpy(buf + sizeof(struct rtp_header) + ext_len, packet->payload->s, packet->payload->len);
 	if (packet->bypass_seq) // inject original seq
 		codec_output_rtp(mp, &ch->csch, packet->handler ? : h, buf, packet->payload->len, packet->ts,
 				(struct rtp_markers) { .marker = packet->p.marker },
@@ -2727,8 +2736,13 @@ static int packet_dtmf_event(struct codec_ssrc_handler *ch, struct codec_ssrc_ha
 {
 	LOCK(&mp->media->dtmf_lock);
 
-	if (mp->media->dtmf_ts == packet->ts)
+	if (mp->media->dtmf_ts == packet->ts) {
+		// The event is deduplicated per media, but suppression is tracked per
+		// input handler. Clear it for every destination that saw this event.
+		if (input_ch->dtmf_start_ts == packet->ts)
+			input_ch->dtmf_start_ts = 0;
 		return 1; // ignore already processed events
+	}
 
 	int ret = dtmf_event_packet(mp, packet->payload, ch->handler->source_pt.clock_rate, packet->ts);
 	if (G_UNLIKELY(ret == -1)) // error
@@ -4024,7 +4038,7 @@ static void __dtx_send_later(struct codec_timer *ct) {
 		// release and try again
 		mutex_unlock(&dtxb->lock);
 
-		if (call && mp_copy.ssrc_out) {
+		if (call && mp_copy.ssrc_out && !ch->decode_only) {
 			// packet consumed - track seq
 			rwlock_lock_r(&call->master_lock);
 			__ssrc_lock_both(&mp_copy);
@@ -4060,6 +4074,8 @@ static void __dtx_send_later(struct codec_timer *ct) {
 
 	rwlock_lock_r(&call->master_lock);
 	__ssrc_lock_both(&mp_copy);
+
+	mp_copy.dtx = true;
 
 	if (dtxp) {
 		ilogs(dtx, LOG_DEBUG, "Decoding DTX-buffered RTP packet (TS %lu) now; "
@@ -4100,8 +4116,17 @@ static void __dtx_send_later(struct codec_timer *ct) {
 			mutex_unlock(&dtxb->lock);
 		}
 	}
-	if (ch && ch->encoder && mp_copy.ssrc_out)
-		mp_copy.ssrc_out->ts_out = ch->encoder->next_pts + ch->csch.first_ts;
+
+	if (ch && mp_copy.ssrc_out) {
+		// The decoder may feed a different output encoder. Use this listener's
+		// RTP clock, including the encoder's sample-to-RTP clock conversion.
+		struct codec_ssrc_handler *output_ch = __output_ssrc_handler(ch, &mp_copy);
+		if (output_ch->encoder)
+			mp_copy.ssrc_out->ts_out = output_ch->csch.first_ts
+					+ fraction_divl(output_ch->encoder->next_pts,
+							&output_ch->encoder->clockrate_fact);
+		ssrc_entry_release(output_ch);
+	}
 
 	mutex_lock(&dtxb->lock);
 
@@ -4537,6 +4562,7 @@ static struct ssrc_entry *__ssrc_handler_decode_new(void *p) {
 
 	__auto_type ch = obj_alloc0(struct codec_ssrc_handler, __free_ssrc_handler);
 	ch->handler = h;
+	ch->decode_only = true;
 	ch->ptime = h->dest_pt.ptime;
 
 	format_t dest_format = {
@@ -4585,6 +4611,7 @@ static void __free_ssrc_handler(struct codec_ssrc_handler *ch) {
 	t_queue_clear_full(&ch->silence_events, silence_event_free);
 	t_queue_clear(&ch->async_jobs);
 	dtx_buffer_stop(&ch->dtx_buffer);
+	resample_shutdown(&ch->ap_resampler);
 }
 
 
@@ -4726,6 +4753,11 @@ static void packet_encoded_tx(struct codec_ssrc_handler *ch, struct media_packet
 		if (!repeats)
 			break;
 	} while (repeats--);
+
+	// Async decoding may finish after the DTX timer saved the encoder state.
+	// Refresh the next RTP timestamp when the output packet is actually encoded.
+	if (mp->dtx && !is_dtmf)
+		mp->ssrc_out->ts_out = ch->csch.first_ts + fraction_divl(pts + duration, cr_fact);
 }
 
 
@@ -4856,7 +4888,7 @@ static int packet_decoded_audio_player(decoder_t *decoder, AVFrame *frame, void 
 		return 0;
 	}
 
-	audio_player_add_frame(m->audio_player, ch->h.ssrc, frame);
+	audio_player_add_frame(m->audio_player, ch->h.ssrc, frame, &ch->ap_resampler);
 	// XXX error checking/reporting
 
 	return 0;
@@ -4892,7 +4924,8 @@ static tc_code __rtp_decode_direct(struct codec_ssrc_handler *ch, struct codec_s
 			code = ret == 0 ? TCC_OK : TCC_ERR;
 		}
 	}
-	__buffer_delay_seq(input_ch->handler->delay_buffer, mp, -1);
+	if (!ch->decode_only) // consumed, not replaced: doesn't count towards the seq offset
+		__buffer_delay_seq(input_ch->handler->delay_buffer, mp, -1);
 	return code;
 }
 static tc_code __rtp_decode_async(struct codec_ssrc_handler *ch, struct codec_ssrc_handler *input_ch,

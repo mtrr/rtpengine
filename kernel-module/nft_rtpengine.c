@@ -1080,7 +1080,11 @@ static void target_put(struct rtpengine_target *t) {
 			free_crypto_context(&t->outputs[i].encrypt_rtp);
 			free_crypto_context(&t->outputs[i].encrypt_rtcp);
 			dst_release(t->outputs[i].dst);
-			put_net(t->outputs[i].net);
+			// A target may be deleted while some output slots are still
+			// uninitialised (or failed during setup). put_net(NULL) can
+			// dereference NULL; only release a reference we acquired.
+			if (t->outputs[i].net)
+				put_net(t->outputs[i].net);
 		}
 		kfree(t->outputs);
 	}
@@ -2705,8 +2709,6 @@ static int table_new_target(struct rtpengine_table *t, struct rtpengine_target_i
 		return -EIO;
 	if (!is_valid_address(&i->local))
 		ret_einval("invalid local address");
-	if (i->num_destinations > RTPE_MAX_FORWARD_DESTINATIONS)
-		ret_einval("too many destinations (%u)", i->num_destinations);
 	if (i->num_payload_types > RTPE_NUM_PAYLOAD_TYPES)
 		ret_einval("too many payload types (%u)", i->num_payload_types);
 	if (!i->non_forwarding) {
@@ -6712,15 +6714,14 @@ static struct sk_buff *proxy_packet_output_rtXp(struct sk_buff *skb, struct rtpe
 {
 	int i;
 	uint32_t pkt_idx;
+	bool need_copy = false;
 
 	if (!rtp->ok) {
 		proxy_packet_output_rtcp(skb, o, rtp, ssrc_idx);
 		return skb;
 	}
 
-	if (o->output.extmap)
-		apply_extmap_filter(skb, o, rtp);
-
+	// first check: drop?
 	if (rtp_pt_idx >= 0) {
 		// blackhole?
 		if (o->output.pt_output[rtp_pt_idx].blackhole)
@@ -6730,7 +6731,37 @@ static struct sk_buff *proxy_packet_output_rtXp(struct sk_buff *skb, struct rtpe
 		if (o->output.pt_output[rtp_pt_idx].min_payload_len
 				&& rtp->payload_len < o->output.pt_output[rtp_pt_idx].min_payload_len)
 			goto drop;
+	}
 
+	// see if we need a copy
+	// extmap rewriting requires it
+	if (o->output.extmap)
+		need_copy = true;
+	// encryption requires copy
+	if (o->output.encrypt.hmac != REH_NULL || o->encrypt_rtp.cipher->encrypt_rtp)
+		need_copy = true;
+	// seq or SSRC manipulations require it
+	if (likely(ssrc_idx >= 0)) {
+		if (o->output.seq_offset[ssrc_idx])
+			need_copy = true;
+		if (o->output.ssrc_subst && likely(o->output.ssrc_out[ssrc_idx]))
+			need_copy = true;
+	}
+
+	// make copy if needed
+	if (need_copy) {
+		struct sk_buff *skb2 = rtpe_skb_cpy(skb, rtp, rtp, t);
+		if (!skb2)
+			goto drop;
+		kfree_skb(skb);
+		skb = skb2;
+	}
+
+	// apply RTP extmap
+	if (o->output.extmap)
+		apply_extmap_filter(skb, o, rtp);
+
+	if (rtp_pt_idx >= 0) {
 		if (o->output.pt_output[rtp_pt_idx].replace_pattern_len) {
 			if (o->output.pt_output[rtp_pt_idx].replace_pattern_len == 1)
 				memset(rtp->payload, o->output.pt_output[rtp_pt_idx].replace_pattern[0],
@@ -6751,15 +6782,6 @@ static struct sk_buff *proxy_packet_output_rtXp(struct sk_buff *skb, struct rtpe
 				+ o->output.seq_offset[ssrc_idx]);
 		if (o->output.ssrc_subst && likely(o->output.ssrc_out[ssrc_idx]))
 			rtp->rtp_header->ssrc = o->output.ssrc_out[ssrc_idx];
-	}
-
-	// copy to encrypt/authenticate needed?
-	if (o->output.encrypt.hmac != REH_NULL || o->encrypt_rtp.cipher->encrypt_rtp) {
-		struct sk_buff *skb2 = rtpe_skb_cpy(skb, rtp, rtp, t);
-		if (!skb2)
-			goto drop;
-		kfree_skb(skb);
-		skb = skb2;
 	}
 
 	pkt_idx = proxy_packet_srtp_encrypt(skb, &o->encrypt_rtp, &o->output.encrypt,
@@ -7161,7 +7183,7 @@ static int rtpengine46(struct sk_buff *oskb,
 			g->decrypt_rtp.cipher->name);
 
 	datalen = ntohs(uh->len);
-	if (datalen < sizeof(*uh))
+	if (datalen < sizeof(*uh) || datalen > oskb->len - (oskb->transport_header - oskb->network_header))
 		goto out_target;
 	datalen -= sizeof(*uh);
 	DBG("udp payload = %u\n", datalen);
@@ -7652,7 +7674,7 @@ static void rtpengine_expr_destroy(const struct nft_ctx *ctx, const struct nft_e
 }
 
 static int rtpengine_expr_dump(struct sk_buff *skb, const struct nft_expr *expr
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6,2,0) || \
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6,1,191) || \
     (LINUX_VERSION_CODE >= KERNEL_VERSION(5,14,0) && \
      defined(RHEL_RELEASE_CODE) && RHEL_RELEASE_CODE >= RHEL_RELEASE_VERSION(9,0))
                 , bool reset
